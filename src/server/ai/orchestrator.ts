@@ -5,20 +5,21 @@
  */
 import { and, asc, count, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { db, schema } from "../db";
-import type { MessageMeta } from "../db/schema";
+import type { Grounding, MessageMeta } from "../db/schema";
 import { AppError, conflict, notFound } from "../errors";
 import { sha256 } from "../crypto";
 import { storage } from "../storage";
 import { extractPdfText } from "../documents";
 import { createChatExercise, getAttempt } from "../services/assessments";
-import { currentTopic, learningContext, profileOf, recordMistake, refreshAchievements, syllabus, type Subject, type SyllabusTopic } from "../services/learning";
+import { currentTopic, learningContext, lessonFrame, profileOf, recordMistake, refreshAchievements, syllabus, type Subject, type SyllabusTopic } from "../services/learning";
 import { getSettings } from "../services/settings";
 import { agentForSubject, AgentUnavailable, loadAgent, type LoadedAgent } from "./agents";
 import { countStudentMessage, runModel } from "./gateway";
 import { summarizeSession } from "./json-tasks";
 import { dynamicSystem, stableSystem, studentTurn } from "./prompts";
 import type { ChatTurn } from "./providers/types";
-import { retrieve, type Passage } from "./retrieval";
+import { retrieve, type Found } from "./retrieval";
+import { cleanPageClaims, PageClaimGuard, pagesNamed, wrongEqualities, type PageRange } from "@/domain/grounding";
 import { MODES, type Mode } from "@/domain/capabilities";
 import { CRITICAL, detectRisk, fenceUntrusted, redactPersonalData, type SafetyCategory } from "@/domain/safety";
 import { citedSources, parseModelExercise, TeacherStreamParser } from "@/domain/teacher-protocol";
@@ -93,14 +94,15 @@ export async function* teach(learner: Learner, input: ChatInput, signal: AbortSi
     await countStudentMessage(learner.studentId, agent);
 
     // 6–7. Memory of this student and this subject; approved sources of this subject
-    const [learning, sources, media] = await Promise.all([
+    const [learning, found, media] = await Promise.all([
       learningContext(learner.studentId, input.subject.id, learner.gradeId, topic),
-      retrieve({ subjectId: input.subject.id, gradeId: learner.gradeId, query: `${topic?.title ?? ""} ${safeText}`, topicId: topic?.id ?? null, chapterId: topic?.chapterId ?? null, agentId: agent.id, useAllSources: agent.config.useAllSources }),
+      retrieve({ subjectId: input.subject.id, gradeId: learner.gradeId, query: `${topic?.title ?? ""} ${safeText}`, topicId: topic?.id ?? null, chapterId: topic?.chapterId ?? null, agentId: agent.id, useAllSources: agent.config.useAllSources, support: ["practice", "exam", "exam_prep", "from_zero"].includes(input.mode) }),
       topic && agent.can("media") ? db.select({ id: topicMedia.id, caption: topicMedia.caption }).from(topicMedia).where(eq(topicMedia.topicId, topic.id)).limit(5) : [],
     ]);
-    const turns = await history(learner, conversation.id, mine.id);
+    const { turns, pages } = await history(learner, conversation.id, mine.id, found.book?.sourceId ?? null);
+    pages.push(...pagesNamed(input.text).map((n) => ({ from: n, to: n })));
     turns.push({ role: "user", text: [studentTurn(safeText), ...attachments.texts].join("\n"), images: attachments.images });
-    yield* reply({ learner, agent, conversationId: conversation.id, subject: input.subject, topic, mode: input.mode, learning, sources, media, turns, signal });
+    yield* reply({ learner, agent, conversationId: conversation.id, subject: input.subject, topic, mode: input.mode, learning, found, pages, media, turns, signal });
   } finally {
     await db.update(conversations).set({ busyUntil: null, updatedAt: new Date() }).where(eq(conversations.id, conversation.id));
   }
@@ -114,18 +116,21 @@ async function unanswered(conversationId: string, clientMessageId: string) {
 
 type ReplyInput = {
   learner: Learner; agent: LoadedAgent; conversationId: string; subject: Subject; topic: SyllabusTopic | null; mode: Mode;
-  learning: Awaited<ReturnType<typeof learningContext>>; sources: Passage[]; media: { id: string; caption: string }[]; turns: ChatTurn[]; signal: AbortSignal; kind?: MessageMeta["kind"];
+  learning: Awaited<ReturnType<typeof learningContext>>; found: Found; /** pages that may be named besides those of the passages */ pages: PageRange[]; media: { id: string; caption: string }[]; turns: ChatTurn[]; signal: AbortSignal; kind?: MessageMeta["kind"];
 };
 
 /** 8–10. Streams the model's answer, turns exercise blocks into gradable questions, stores the message. */
 async function* reply(r: ReplyInput): AsyncGenerator<ChatEvent> {
-  const parser = new TeacherStreamParser();
+  const parser = new TeacherStreamParser(), sources = r.found.passages, frame = r.learning.lesson;
+  const allowed: PageRange[] = [...sources.filter((s) => s.official).map((s) => ({ from: s.pageStart, to: s.pageEnd })), ...(r.found.book && frame?.pageStart ? [{ from: frame.pageStart, to: frame.pageEnd ?? frame.pageStart }] : []), ...sources.filter((s) => !s.official).map((s) => ({ from: s.pageStart, to: s.pageEnd })), ...r.pages], guard = new PageClaimGuard(allowed);
   const meta: MessageMeta = { mode: r.mode, promptVersion: r.agent.prompt.version, ...(r.kind ? { kind: r.kind } : {}) };
   let content = "", storedId = "", failure: unknown = null, stopped = false;
   const handle = async function* (events: ReturnType<TeacherStreamParser["push"]>): AsyncGenerator<ChatEvent> {
     for (const e of events) {
-      if (e.type === "text") { content += e.text; yield { type: "delta", text: e.text }; }
-      else if (e.type === "media") {
+      if (e.type === "text") { const text = guard.push(e.text); if (text) { content += text; yield { type: "delta", text }; } continue; }
+      const held = guard.flush();
+      if (held) { content += held; yield { type: "delta", text: held }; }
+      if (e.type === "media") {
         const m = r.media[e.n - 1];
         if (m) { meta.mediaIds = [...new Set([...(meta.mediaIds ?? []), m.id])]; const mark = `\n\n[[media:${m.id}]]\n\n`; content += mark; yield { type: "delta", text: mark }; }
       } else if (e.type === "safety") {
@@ -134,7 +139,9 @@ async function* reply(r: ReplyInput): AsyncGenerator<ChatEvent> {
         await logSafety(r.learner.studentId, r.conversationId, null, category, "model");
       } else if (r.agent.can("exercises")) {
         const lang = r.subject.contentLang as "en" | "ar" | "math";
-        const p = parseModelExercise(e.raw, lang);
+        // Page numbers in an exercise are checked like those in the text.
+        const checked = cleanPageClaims(e.raw, allowed), p = parseModelExercise(checked.text, lang);
+        guard.removed += checked.removed;
         if (p.ok) {
           const ex = await db.transaction((tx) => createChatExercise(tx, { studentId: r.learner.studentId, subjectId: r.subject.id, topicId: r.topic?.id ?? null, question: p.question }));
           meta.exerciseIds = [...(meta.exerciseIds ?? []), ex.attemptId];
@@ -152,13 +159,17 @@ async function* reply(r: ReplyInput): AsyncGenerator<ChatEvent> {
   try {
     for await (const e of runModel({
       agent: r.agent, tier: MODES[r.mode].tier, purpose: "chat", studentId: r.learner.studentId, subjectId: r.subject.id, signal: r.signal, turns: r.turns,
-      system: { stable: stableSystem(r.agent), dynamic: dynamicSystem({ mode: r.mode, learning: r.learning, sources: r.sources, media: r.media.map((m, i) => ({ n: i + 1, caption: m.caption })) }) },
+      system: { stable: stableSystem(r.agent), dynamic: dynamicSystem({ mode: r.mode, learning: r.learning, sources, book: r.found.book, missingPages: r.found.missingPages, media: r.media.map((m, i) => ({ n: i + 1, caption: m.caption })) }) },
     })) {
       if (e.type === "waiting") yield e;
       else if (e.type === "text") yield* handle(parser.push(e.text));
       else { meta.model = e.model; if (e.stop === "length") meta.partial = true; if (e.stop === "refusal") meta.error = "refusal"; }
     }
     yield* handle(parser.flush());
+    const rest = guard.flush();
+    if (rest) { content += rest; yield { type: "delta", text: rest }; }
+    // Arithmetic is recomputed by the program; the model's own check is not enough.
+    if (r.subject.contentLang === "math") { const wrong = wrongEqualities(content, r.turns.filter((t) => t.role === "user").map((t) => t.text).join("\n")); if (wrong.length) { meta.mathNotes = wrong; const note = `\n\n**بررسی خودکار محاسبه:** ${wrong.join(" ")}`; content += note; yield { type: "delta", text: note }; } }
     if (!content.trim()) { content = "نتوانستم به این پیام جواب بدهم. می‌شود آن را جور دیگری بپرسی یا به درس برگردیم؟"; yield { type: "delta", text: content }; }
     stopped = true;
   } catch (e) { failure = e; }
@@ -169,10 +180,15 @@ async function* reply(r: ReplyInput): AsyncGenerator<ChatEvent> {
     if (content.trim()) await store();
   }
   async function store() {
-    const cited = citedSources(content, r.sources.map((s) => s.n));
-    if (cited.length) meta.sources = r.sources.filter((s) => cited.includes(s.n)).map(({ content: _c, ...ref }) => ref);
+    const cited = citedSources(content, sources.map((s) => s.n)), used = sources.filter((s) => cited.includes(s.n));
+    if (used.length) meta.sources = used.map(({ content: _c, ...ref }) => ref);
+    meta.grounding = groundingOf(r.found, used.some((s) => s.official), used.length > 0);
+    if (guard.removed) meta.removedPageClaims = guard.removed;
     const [m] = await db.insert(messages).values({ conversationId: r.conversationId, role: "teacher", content, metadata: meta }).returning({ id: messages.id });
     storedId = m.id;
+    // Where in the book this lesson has got to, so that the next one goes on from there.
+    const page = r.topic?.pageEnd ? Math.max(0, ...used.filter((s) => s.official && s.pageStart >= r.topic!.pageStart! && s.pageEnd <= r.topic!.pageEnd!).map((s) => s.pageEnd)) : 0;
+    if (page) await db.update(learningProfiles).set({ lastPage: sql`case when ${learningProfiles.lastTopicId} = ${r.topic!.id}::uuid then greatest(coalesce(${learningProfiles.lastPage}, 0), ${page}::int) else ${page}::int end`, lastTopicId: r.topic!.id }).where(and(eq(learningProfiles.studentId, r.learner.studentId), eq(learningProfiles.subjectId, r.subject.id)));
   }
   if (failure) {
     if (r.signal.aborted) return;
@@ -183,7 +199,8 @@ async function* reply(r: ReplyInput): AsyncGenerator<ChatEvent> {
   }
   yield { type: "done", messageId: storedId, metadata: meta };
 }
-async function history(learner: Learner, conversationId: string, exceptId: string): Promise<ChatTurn[]> {
+const groundingOf = (found: Found, official: boolean, any: boolean): Grounding => (official ? "book" : any ? "supplement" : found.passages.some((p) => p.official) ? "offered" : found.book ? "none" : "no_book");
+async function history(learner: Learner, conversationId: string, exceptId: string, bookId: string | null): Promise<{ turns: ChatTurn[]; pages: PageRange[] }> {
   const rows = (await db.select().from(messages).where(eq(messages.conversationId, conversationId)).orderBy(desc(messages.createdAt)).limit(HISTORY + 1)).filter((m) => m.id !== exceptId).reverse();
   const turns: ChatTurn[] = [];
   for (const m of rows) {
@@ -196,7 +213,8 @@ async function history(learner: Learner, conversationId: string, exceptId: strin
   }
   while (turns.length && turns[0].role === "assistant") turns.shift();
   if (turns.length && turns[turns.length - 1].role === "user") turns.push({ role: "assistant", text: "(پاسخ کامل نشد)" });
-  return turns;
+  // A page that was cited earlier in this class from the same book may be named again.
+  return { turns, pages: rows.flatMap((m) => (m.metadata.sources ?? []).filter((s) => s.official && s.sourceId === bookId).map((s) => ({ from: s.pageStart, to: s.pageEnd }))) };
 }
 
 /** The model sees its own exercises as plain text together with how the student did. */
@@ -251,8 +269,12 @@ export async function* openLesson(learner: Learner, input: { subject: Subject; m
   const [c] = await db.insert(conversations).values({ studentId: learner.studentId, subjectId: input.subject.id, agentId: agent.id, topicId: topic.id, mode: input.mode, title: `${MODES[input.mode].label}: ${topic.title}`, busyUntil: new Date(Date.now() + BUSY_MS) }).returning();
   try {
     yield { type: "meta", conversationId: c.id, messageId: "", topic: { id: topic.id, title: topic.title } };
-    const shared = input.mode === "from_zero";
-    const key = sha256([agent.id, agent.prompt.version, agent.model("standard"), topic.id, "opening-v1", agent.config.updatedAt.toISOString()].join("|"));
+    const shared = input.mode === "from_zero", learning: ReplyInput["learning"] = shared
+      ? { level: "zero", topic: { title: topic.title, chapter: topic.chapterTitle, objectives: topic.objectives, mastery: 0, status: "not_started" }, weak: [], due: [], mistakes: [], summary: "", nextPlan: "", lastPage: null, ...(topic.sourceId ? { lesson: lessonFrame(await syllabus(input.subject.id, learner.gradeId), topic, () => "learning") } : {}) }
+      : await learningContext(learner.studentId, input.subject.id, learner.gradeId, topic);
+    const found = await retrieve({ subjectId: input.subject.id, gradeId: learner.gradeId, query: topic.title, topicId: topic.id, chapterId: topic.chapterId, agentId: agent.id, useAllSources: agent.config.useAllSources, lesson: { fromPage: input.mode === "continue" ? learning.lastPage ?? null : null }, support: true });
+    // The passages are part of the key: another edition, or a corrected page, makes a new opening.
+    const key = sha256([agent.id, agent.prompt.version, agent.model("standard"), topic.id, "opening-v2", agent.config.updatedAt.toISOString(), found.book?.sourceId ?? "", ...found.passages.map((p) => `${p.sourceId}:${p.pageStart}:${sha256(p.content)}`)].join("|"));
     if (shared) {
       const [hit] = await db.update(aiResponseCache).set({ hits: sql`${aiResponseCache.hits} + 1` }).where(eq(aiResponseCache.key, key)).returning();
       if (hit) {
@@ -263,12 +285,8 @@ export async function* openLesson(learner: Learner, input: { subject: Subject; m
         return;
       }
     }
-    const [learning, sources] = await Promise.all([
-      shared ? { level: "zero" as const, topic: { title: topic.title, chapter: topic.chapterTitle, objectives: topic.objectives, mastery: 0, status: "not_started" as const }, weak: [], due: [], mistakes: [], summary: "", nextPlan: "" } : learningContext(learner.studentId, input.subject.id, learner.gradeId, topic),
-      retrieve({ subjectId: input.subject.id, gradeId: learner.gradeId, query: topic.title, topicId: topic.id, chapterId: topic.chapterId, agentId: agent.id, useAllSources: agent.config.useAllSources }),
-    ]);
     const ask = `(The student has just entered the class. Open the session for the topic «${topic.title}» in this mode. Greet in at most five words.${shared ? " Do not output an exercise block yet; end with one short question." : ""})`;
-    yield* reply({ learner, agent, conversationId: c.id, subject: input.subject, topic, mode: input.mode, learning, sources, media: [], turns: [{ role: "user", text: ask }], signal, kind: "opening" });
+    yield* reply({ learner, agent, conversationId: c.id, subject: input.subject, topic, mode: input.mode, learning, found, pages: [], media: [], turns: [{ role: "user", text: ask }], signal, kind: "opening" });
     if (shared) {
       const [m] = await db.select().from(messages).where(and(eq(messages.conversationId, c.id), eq(messages.role, "teacher"))).limit(1);
       if (m && !m.metadata.partial && !m.metadata.error && !m.metadata.exerciseIds && !m.metadata.safety) await db.insert(aiResponseCache).values({ key, agentId: agent.id, content: m.content, metadata: m.metadata }).onConflictDoNothing();
@@ -324,7 +342,7 @@ export async function noteVisit(learner: Learner, conversationId: string) {
   const [{ n }] = await db.select({ n: count() }).from(messages).where(and(eq(messages.conversationId, c.id), eq(messages.role, "student")));
   await db.transaction(async (tx) => {
     await profileOf(learner.studentId, c.subjectId, tx);
-    await tx.update(learningProfiles).set({ lastTopicId: c.topicId }).where(and(eq(learningProfiles.studentId, learner.studentId), eq(learningProfiles.subjectId, c.subjectId)));
+    await tx.update(learningProfiles).set({ lastTopicId: c.topicId, lastPage: sql`case when ${learningProfiles.lastTopicId} = ${c.topicId}::uuid then ${learningProfiles.lastPage} end` }).where(and(eq(learningProfiles.studentId, learner.studentId), eq(learningProfiles.subjectId, c.subjectId)));
     if (n >= 2) await markTaught(tx, learner.studentId, c.topicId!);
     await refreshAchievements(tx, learner.studentId);
   });

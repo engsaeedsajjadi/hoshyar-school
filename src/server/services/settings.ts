@@ -1,11 +1,18 @@
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "../db";
+import { validYear } from "@/domain/book-identity";
 import { DEFAULT_SAFETY_MESSAGE } from "@/domain/safety";
 import { DEFAULT_INTERVALS } from "@/domain/mastery";
 
 const limit = z.number().int().positive().max(1_000_000_000).nullable();
 export const settingsSchema = z.object({
+  /** the school year that is taught now; it decides which textbook versions the teachers use */
+  academicYear: z.string().refine(validYear, "سال تحصیلی را مثل 1405-1406 بنویسید.").default("1405-1406"),
+  /** looks at the official catalog by itself once in this many days; null turns that off */
+  bookCheckDays: z.number().int().min(7, "دست‌کم ۷ روز").max(365).nullable().default(30),
+  /** scanned pages that may be read by the cloud model in one day, all books together; null leaves only the neuron limit */
+  cloudOcrPagesPerDay: z.number().int().min(0).max(600).nullable().default(60),
   safetyMessage: z.string().trim().min(40, "پیام ایمنی خیلی کوتاه است.").max(4000).default(DEFAULT_SAFETY_MESSAGE),
   reviewIntervals: z.array(z.number().min(0).max(365)).length(5, "پنج فاصله لازم است.")
     .refine((a) => a.every((v, i) => i === 0 || v > a[i - 1]), "فاصله‌ها باید رو به افزایش باشند.").default(DEFAULT_INTERVALS),

@@ -1,15 +1,23 @@
-import { sql } from "drizzle-orm";
-import { db, pool } from "../db";
+import { eq, sql, type SQL } from "drizzle-orm";
+import { db, pool, schema } from "../db";
+import type { SourceRef } from "../db/schema";
 import { hasVector } from "../db/vector";
 import { getSettings } from "../services/settings";
+import { activeBook, type ActiveBook } from "../textbooks/registry";
 import { embedTexts } from "./gateway";
+import type { BlockKind } from "@/domain/book-text";
+import { pagesNamed } from "@/domain/grounding";
 import { searchTerms } from "@/domain/text";
-import { schema } from "../db";
-import { eq } from "drizzle-orm";
-import type { SourceRef } from "../db/schema";
 
 export type Passage = SourceRef & { content: string };
-type Row = { id: string; source_id: string; title: string; source_type: string; chapter: string | null; page_start: number; page_end: number; content: string };
+export type Found = {
+  passages: Passage[];
+  /** the textbook that lessons of this subject follow now, or null when none is active */
+  book: ActiveBook | null;
+  /** pages the student named that this book does not have */
+  missingPages?: number[];
+};
+type Row = { id: string; source_id: string; title: string; source_type: string; chapter: string | null; section: string | null; kind: BlockKind; academic_year: string | null; page_start: number; page_end: number; content: string };
 
 /** The configured embedding model, or null when semantic search is off. */
 export async function embeddingModel() {
@@ -20,40 +28,63 @@ export async function embeddingModel() {
 }
 export const vectorLiteral = (v: number[]) => `[${v.join(",")}]`;
 
+export type RetrieveInput = {
+  subjectId: string; gradeId: string; query: string; topicId: string | null; chapterId: string | null; agentId: string; useAllSources: boolean; limit?: number;
+  /** opening or continuing a lesson: take the section in reading order from this page on, instead of searching for words */
+  lesson?: { fromPage: number | null };
+  /** also bring one example or exercise of the section */
+  support?: boolean;
+};
 /**
- * Finds approved passages for a question: full-text search always, semantic
- * search when it is configured, merged by reciprocal rank. Only sources that
- * were approved for this subject and that the agent may use are searched.
+ * The active textbook first: passages near the student's section, then the
+ * rest of the book. Extra material is searched only when the book has nothing.
+ * Other editions, other years, other grades and unapproved files are outside
+ * the query itself, so no wording of a question can reach them.
  */
-export async function retrieve(input: { subjectId: string; gradeId: string; query: string; topicId: string | null; chapterId: string | null; agentId: string; useAllSources: boolean; limit?: number }): Promise<Passage[]> {
-  const limit = input.limit ?? 3;
-  const terms = searchTerms(input.query);
-  const scope = sql`c.subject_id = ${input.subjectId} and s.grade_id = ${input.gradeId} and s.approval_status = 'approved'
+export async function retrieve(input: RetrieveInput): Promise<Found> {
+  const limit = input.limit ?? 3, book = await activeBook(input.subjectId, input.gradeId), terms = searchTerms(input.query);
+  const permitted = sql`c.subject_id = ${input.subjectId} and s.subject_id = ${input.subjectId} and s.grade_id = ${input.gradeId} and s.approval_status = 'approved'
     and (${input.useAllSources} or exists (select 1 from ai_agent_sources a where a.agent_id = ${input.agentId} and a.source_id = s.id))`;
-  const cols = sql`c.id, c.source_id, s.title, s.source_type, ch.title as chapter, c.page_start, c.page_end, c.content`;
-  const from = sql`source_chunks c join curriculum_sources s on s.id = c.source_id left join curriculum_chapters ch on ch.id = c.chapter_id`;
-  const near = sql`(case when c.topic_id = ${input.topicId}::uuid then 0.5 when c.chapter_id = ${input.chapterId}::uuid then 0.25 else 0 end)`;
+  const official = book ? sql`${permitted} and s.id = ${book.sourceId} and s.source_type = 'official_book'` : null, extra = sql`${permitted} and s.source_type <> 'official_book'`;
+  const cols = sql`c.id, c.source_id, coalesce(s.official_title, s.title) as title, s.source_type, s.academic_year, ch.title as chapter, t.title as section, c.kind, c.page_start, c.page_end, c.content`;
+  const from = sql`source_chunks c join curriculum_sources s on s.id = c.source_id left join curriculum_chapters ch on ch.id = c.chapter_id left join curriculum_topics t on t.id = c.topic_id`;
+  // Extra material may still be filed under the topic that the textbook section continues.
+  const here = sql`(c.topic_id = ${input.topicId}::uuid or c.topic_id in (select previous_topic_id from curriculum_topic_links where topic_id = ${input.topicId}::uuid))`;
+  const near = sql`(case when ${here} then 0.5 when c.chapter_id = ${input.chapterId}::uuid then 0.25 else 0 end)`;
+  const rows = async (where: SQL, order: SQL, n: number) => (await db.execute<Row>(sql`select ${cols} from ${from} where ${where} order by ${order} limit ${n}`)).rows;
 
-  const lists: Row[][] = [];
-  if (terms.length) {
-    // Terms contain letters and digits only (searchTerms strips punctuation), so they are safe inside a tsquery.
-    const q = terms.map((t) => `${t.replace(/[^\p{L}\p{N}]/gu, "")}:*`).filter((t) => t.length > 2).join(" | ");
-    if (q) lists.push((await db.execute<Row>(sql`select ${cols} from ${from} where ${scope} and c.tsv @@ to_tsquery('simple', ${q}) order by ts_rank_cd(c.tsv, to_tsquery('simple', ${q})) + ${near} desc, c.id limit 12`)).rows);
-  }
+  // Terms contain letters and digits only (searchTerms strips punctuation), so they are safe inside a tsquery.
+  const q = terms.map((t) => `${t.replace(/[^\p{L}\p{N}]/gu, "")}:*`).filter((t) => t.length > 2).join(" | ");
   const embedding = await embeddingModel();
-  if (embedding) {
-    try {
-      const [v] = await embedTexts(embedding.provider, embedding.model, [input.query.slice(0, 1500)]);
-      lists.push((await db.execute<Row>(sql`select ${cols} from ${from} where ${scope} and c.embedding_model = ${embedding.model} and c.embedding is not null order by (c.embedding <=> ${vectorLiteral(v)}::vector) - ${near} * 0.1 limit 12`)).rows);
-    } catch (e) { console.warn("[rag] semantic search skipped:", (e as Error).message); }
-  }
-  // Nothing matched the words: fall back to the opening passages of the topic being taught.
-  if (!lists.some((l) => l.length) && (input.topicId || input.chapterId))
-    lists.push((await db.execute<Row>(sql`select ${cols} from ${from} where ${scope} and (c.topic_id = ${input.topicId}::uuid or c.chapter_id = ${input.chapterId}::uuid) order by (c.topic_id = ${input.topicId}::uuid) desc nulls last, c.chunk_index limit 2`)).rows);
+  let vector: string | null = null;
+  if (embedding && !input.lesson) try { vector = vectorLiteral((await embedTexts(embedding.provider, embedding.model, [input.query.slice(0, 1500)]))[0]); } catch (e) { console.warn("[rag] semantic search skipped:", (e as Error).message); }
+  const search = async (scope: SQL): Promise<Row[]> => {
+    const lists: Row[][] = [];
+    if (q) lists.push(await rows(sql`${scope} and c.tsv @@ to_tsquery('simple', ${q})`, sql`ts_rank_cd(c.tsv, to_tsquery('simple', ${q})) + ${near} desc, c.id`, 12));
+    if (vector) lists.push(await rows(sql`${scope} and c.embedding_model = ${embedding!.model} and c.embedding is not null`, sql`(c.embedding <=> ${vector}::vector) - ${near} * 0.1`, 12));
+    // Nothing matched the words: fall back to the opening passages of the topic being taught.
+    if (!lists.some((l) => l.length) && (input.topicId || input.chapterId)) lists.push(await rows(sql`${scope} and (${here} or c.chapter_id = ${input.chapterId}::uuid)`, sql`coalesce(${here}, false) desc, c.chunk_index`, 2));
+    const score = new Map<string, { row: Row; s: number }>();
+    for (const list of lists) list.forEach((row, i) => { const e = score.get(row.id) ?? { row, s: 0 }; e.s += 1 / (60 + i); score.set(row.id, e); });
+    return [...score.values()].sort((a, b) => b.s - a.s).map((x) => x.row);
+  };
 
-  const score = new Map<string, { row: Row; s: number }>();
-  for (const list of lists) list.forEach((row, i) => { const e = score.get(row.id) ?? { row, s: 0 }; e.s += 1 / (60 + i); score.set(row.id, e); });
-  return [...score.values()].sort((a, b) => b.s - a.s).slice(0, limit).map(({ row }, i) => ({
-    n: i + 1, sourceId: row.source_id, title: row.title, official: row.source_type === "official_book", chapter: row.chapter, pageStart: row.page_start, pageEnd: row.page_end, content: row.content,
-  }));
+  const picked: Row[] = [], add = (list: Row[], max: number) => { for (const r of list) if (picked.length < max && !picked.some((p) => p.id === r.id)) picked.push(r); };
+  const named = pagesNamed(input.query), missingPages = book ? named.filter((n) => n < Math.max(1, book.firstPage) || n > book.lastPage) : [];
+  if (official) {
+    const asked = named.filter((n) => !missingPages.includes(n));
+    if (asked.length) add(await rows(sql`${official} and c.page_start in (${sql.join(asked.map((n) => sql`${n}`), sql`, `)})`, sql`c.chunk_index`, limit), limit);
+    if (input.lesson && input.topicId) {
+      const page = input.lesson.fromPage;
+      add(await rows(sql`${official} and c.topic_id = ${input.topicId}::uuid ${page ? sql`and c.page_start >= ${page}` : sql``}`, sql`c.chunk_index`, limit), limit);
+    }
+    if (picked.length < limit) add(await search(official), limit);
+    if (input.support && input.topicId && picked.length && !picked.some((p) => ["example", "exercise", "activity"].includes(p.kind)))
+      add(await rows(sql`${official} and c.topic_id = ${input.topicId}::uuid and c.kind in ('example','exercise','activity')`, sql`(c.kind = 'example') desc, c.chunk_index`, 1), limit + 1);
+  }
+  if (!picked.length) add(await search(extra), limit);
+  return {
+    book, ...(missingPages.length ? { missingPages } : {}),
+    passages: picked.map((r, i) => ({ n: i + 1, sourceId: r.source_id, title: r.title, official: r.source_type === "official_book", chapter: r.chapter, section: r.section, kind: r.kind, academicYear: r.academic_year, pageStart: r.page_start, pageEnd: r.page_end, content: r.content })),
+  };
 }

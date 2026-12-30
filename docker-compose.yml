@@ -2,7 +2,7 @@ name: hoshyar-school
 
 x-app: &app
   build: .
-  image: hoshyar-school:1.0.0
+  image: hoshyar-school:1.1.0
   env_file: .env
   environment: &env
     DATABASE_URL: postgres://hoshyar:${POSTGRES_PASSWORD:?Run setup.ps1 first, or fill in .env}@db:5432/hoshyar
@@ -41,6 +41,15 @@ services:
     restart: unless-stopped
     ports:
       - "${APP_PORT:-3000}:3000"
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
+  # Finds, downloads and reads the official textbooks. The jobs are in the database, so stopping this at any time is safe.
+  books:
+    <<: *app
+    restart: unless-stopped
+    command: npm run -s books:work -- --loop
+    healthcheck: { disable: true }
     depends_on:
       setup: { condition: service_completed_successfully }
 

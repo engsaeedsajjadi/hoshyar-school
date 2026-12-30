@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, pool, schema } from "../db";
 import { hasVector } from "../db/vector";
@@ -15,6 +15,9 @@ import { readPageImage } from "../ai/json-tasks";
 import { embeddingModel, vectorLiteral } from "../ai/retrieval";
 import { MAX_SOURCE_BYTES, MIME, sniff } from "./files";
 import { gradeSeven } from "./students";
+import { recheckOutline } from "../textbooks/pipeline";
+import { assertDeletable, currentYear, registerVersion, sameFile } from "../textbooks/registry";
+import { validYear } from "@/domain/book-identity";
 import { assignChapters, chunkPages } from "@/domain/chunking";
 import { normalizeAnswer } from "@/domain/text";
 
@@ -52,6 +55,8 @@ export const sourceMetaSchema = z.object({
   publisher: z.string().trim().max(200).default(""), edition: z.string().trim().max(60).default(""),
   /** printed number of the file's first page, so that citations match the book in the student's hand */
   firstPageNumber: z.number().int().min(-20).max(2000).default(1),
+  /** official books only: the school year of this edition; empty means the year in the settings */
+  academicYear: z.string().trim().default("").refine((y) => !y || validYear(y), "سال تحصیلی را مثل 1405-1406 بنویسید."), bookCode: z.string().trim().max(40).default(""),
 });
 export async function completeUpload(user: CurrentUser, input: z.output<typeof sourceMetaSchema>, ip: string) {
   const u = await ownUpload(user, input.uploadId);
@@ -63,8 +68,18 @@ export async function completeUpload(user: CurrentUser, input: z.output<typeof s
   const body = Buffer.concat(parts), kind = sniff(body);
   if (!kind) { await dropParts(u.id, u.partCount); await db.delete(uploads).where(eq(uploads.id, u.id)); throw new AppError(415, "bad_type", "فقط PDF، DOCX، TXT و تصویر پذیرفته می‌شود."); }
   const hash = sha256(body), grade = await gradeSeven();
-  const [same] = await db.select({ title: sources.title }).from(sources).innerJoin(files, eq(files.id, sources.fileId)).where(and(eq(files.sha256, hash), eq(sources.subjectId, subject.id)));
+  const year = input.academicYear || (await currentYear());
+  // The same file may be the official book of two years; within one year it is a duplicate.
+  const [same] = input.sourceType === "official_book" ? [await sameFile(subject.id, grade.id, year, hash)] : await db.select({ title: sources.title }).from(sources).innerJoin(files, eq(files.id, sources.fileId)).where(and(eq(files.sha256, hash), eq(sources.subjectId, subject.id)));
   if (same) throw conflict(`این فایل قبلاً با عنوان «${same.title}» بارگذاری شده است.`, "duplicate_file");
+  if (input.sourceType === "official_book") {
+    if (kind !== "pdf") throw new AppError(415, "bad_type", "کتاب رسمی باید فایل PDF باشد.");
+    const v = await registerVersion({ subjectId: subject.id, gradeId: grade.id, academicYear: year, title: input.title, body, ownerId: user.id, originalName: u.originalName, publicationStatus: "uploaded", bookCode: input.bookCode, publisher: input.publisher, edition: input.edition, pageOffset: input.firstPageNumber - 1, offsetBasis: input.firstPageNumber === 1 ? "assumed" : "manual" });
+    await db.delete(uploads).where(eq(uploads.id, u.id));
+    await dropParts(u.id, u.partCount);
+    await audit({ actorId: user.id, action: "source.uploaded", resourceType: "source", resourceId: v.id, metadata: { type: input.sourceType, bytes: body.length, year, version: v.version }, ip });
+    return { id: v.id, book: { subjectId: subject.id, gradeId: grade.id, academicYear: year } };
+  }
   const storageKey = `curriculum_source/${randomUUID()}`;
   await storage().put(storageKey, body, MIME[kind]);
   const id = await db.transaction(async (tx) => {
@@ -75,7 +90,7 @@ export async function completeUpload(user: CurrentUser, input: z.output<typeof s
     return s.id;
   });
   await dropParts(u.id, u.partCount);
-  return { id };
+  return { id, book: null };
 }
 
 async function load(id: string) {
@@ -85,9 +100,9 @@ async function load(id: string) {
 }
 
 // ---------- processing ----------
-/** Extracts text and proposes a chapter for every page. The result always waits for a person's review. */
+/** Extracts text and proposes a chapter for every page. The result always waits for a person's review. Official textbooks take the longer way in ../textbooks. */
 export async function processSource(id: string) {
-  const [claimed] = await db.update(sources).set({ processingStatus: "processing", processingError: null, heartbeatAt: new Date() }).where(and(eq(sources.id, id), inArray(sources.processingStatus, ["queued", "failed", "ready_for_review"]))).returning({ id: sources.id });
+  const [claimed] = await db.update(sources).set({ processingStatus: "processing", processingError: null, heartbeatAt: new Date() }).where(and(eq(sources.id, id), isNull(sources.sourceVersion), inArray(sources.processingStatus, ["queued", "failed", "ready_for_review"]))).returning({ id: sources.id });
   if (!claimed) return;
   try {
     const { s, f, subject } = await load(id);
@@ -112,7 +127,7 @@ export async function processSource(id: string) {
     await db.transaction(async (tx) => {
       await tx.delete(pages).where(eq(pages.sourceId, id));
       for (let i = 0; i < list.length; i += 200)
-        await tx.insert(pages).values(list.slice(i, i + 200).map((p, j) => ({ sourceId: id, pageNumber: p.page + offset, text: p.text, extraction: p.extraction, topicId: s.topicId, chapterId: topicChapter ?? (guess[i + j] === null ? null : byNumber.get(guess[i + j]!) ?? null) })));
+        await tx.insert(pages).values(list.slice(i, i + 200).map((p, j) => ({ sourceId: id, pageNumber: p.page + offset, pdfPage: p.page, text: p.text, extraction: p.extraction, topicId: s.topicId, chapterId: topicChapter ?? (guess[i + j] === null ? null : byNumber.get(guess[i + j]!) ?? null) })));
       await tx.update(sources).set({ processingStatus: "ready_for_review", pageMetadata: { ...s.pageMetadata, pageCount: list.length } }).where(eq(sources.id, id));
     });
   } catch (e) {
@@ -131,9 +146,11 @@ export async function readPageWithAi(sourceId: string, pageId: string) {
   const ref = await agentForSubject(s.subjectId, s.gradeId);
   if (!ref) throw badRequest("برای این درس معلم هوشمندی تعریف نشده است.");
   const agent = await loadAgent(ref.id, { allowDisabled: true });
-  const image = pdf ? await renderPdfPage(body, p.pageNumber - (s.pageMetadata.pageOffset ?? 0)) : body;
+  const image = pdf ? await renderPdfPage(body, p.pdfPage ?? p.pageNumber - (s.pageMetadata.pageOffset ?? 0)) : body;
   const text = await readPageImage({ agent, subjectId: s.subjectId }, { mime: pdf ? "image/jpeg" : f.mimeType, base64: image.toString("base64") });
-  await db.update(pages).set({ text, extraction: "ai", edited: false }).where(eq(pages.id, pageId));
+  if (s.approvalStatus === "approved") throw conflict("این منبع تأیید شده است. برای ویرایش اول آن را از تأیید خارج کنید.");
+  await db.update(pages).set({ text, extraction: "ai", edited: false, confidence: null, ocrError: null, review: "needs_review" }).where(eq(pages.id, pageId));
+  if (s.sourceVersion !== null) await recheckOutline(sourceId);
   return { text };
 }
 export async function pageImage(sourceId: string, pageId: string): Promise<{ body: Buffer; mime: string }> {
@@ -141,7 +158,7 @@ export async function pageImage(sourceId: string, pageId: string): Promise<{ bod
   const [p] = await db.select().from(pages).where(and(eq(pages.id, pageId), eq(pages.sourceId, sourceId)));
   if (!p) throw notFound("صفحه");
   const body = await storage().get(f.storageKey), kind = sniff(body);
-  if (kind === "pdf") return { body: await renderPdfPage(body, p.pageNumber - (s.pageMetadata.pageOffset ?? 0)), mime: "image/jpeg" };
+  if (kind === "pdf") return { body: await renderPdfPage(body, p.pdfPage ?? p.pageNumber - (s.pageMetadata.pageOffset ?? 0)), mime: "image/jpeg" };
   if (kind === "docx" || kind === "txt") throw notFound("تصویر صفحه");
   return { body, mime: f.mimeType };
 }
@@ -157,7 +174,10 @@ export async function patchPage(sourceId: string, pageId: string, input: z.outpu
   if (s.approvalStatus === "approved") throw conflict("این منبع تأیید شده است. برای ویرایش اول آن را از تأیید خارج کنید.");
   const [p] = await db.select().from(pages).where(and(eq(pages.id, pageId), eq(pages.sourceId, sourceId)));
   if (!p) throw notFound("صفحه");
-  await db.update(pages).set({ text: input.text, chapterId: input.chapterId, topicId: input.topicId, ...(input.text !== undefined ? { edited: true, extraction: p.extraction === "needs_reading" ? "typed" : p.extraction } : {}) }).where(eq(pages.id, pageId));
+  const book = s.sourceVersion !== null;
+  if (book && (input.chapterId !== undefined || input.topicId !== undefined)) throw conflict("فصل صفحه‌های کتاب رسمی از ساختار همان کتاب می‌آید و در صفحه بررسی کتاب عوض می‌شود.", "book_outline");
+  await db.update(pages).set({ text: input.text, chapterId: input.chapterId, topicId: input.topicId, ...(input.text !== undefined ? { edited: true, review: "reviewed", extraction: p.extraction === "needs_reading" ? "typed" : p.extraction } : {}) }).where(eq(pages.id, pageId));
+  if (book && input.text !== undefined) await recheckOutline(sourceId);
   if (input.applyToFollowing && input.chapterId !== undefined)
     await db.update(pages).set({ chapterId: input.chapterId }).where(and(eq(pages.sourceId, sourceId), sql`${pages.pageNumber} > ${p.pageNumber}`, sql`${pages.chapterId} is not distinct from ${p.chapterId}::uuid`,
       sql`not exists (select 1 from ${pages} x where x.source_id = ${sourceId} and x.page_number > ${p.pageNumber} and x.page_number < ${pages.pageNumber} and x.chapter_id is distinct from ${p.chapterId}::uuid)`));
@@ -166,7 +186,9 @@ export async function patchPage(sourceId: string, pageId: string, input: z.outpu
 /** Approval builds the search index. Until then no teacher sees a word of the source. */
 export async function setApproval(user: CurrentUser, id: string, decision: "approved" | "rejected" | "pending", ip: string) {
   const { s } = await load(id);
+  if (s.sourceVersion !== null) throw conflict("کتاب رسمی در صفحه بررسی کتاب و با چک‌لیست تأیید می‌شود.", "use_book_review");
   if (decision === "approved") {
+    if (s.sourceType === "official_book") throw conflict("این کتاب پیش از افزوده شدن سال تحصیلی و نسخه بارگذاری شده است. فایل آن را دوباره بارگذاری کنید تا بررسی کامل شود.", "old_book");
     if (!["ready_for_review", "indexed"].includes(s.processingStatus)) throw conflict("پردازش این منبع هنوز تمام نشده است.");
     const rows = await db.select().from(pages).where(eq(pages.sourceId, id)).orderBy(asc(pages.pageNumber));
     const list = chunkPages(rows.map((r) => ({ page: r.pageNumber, text: r.text, chapterId: r.chapterId, topicId: r.topicId })));
@@ -204,6 +226,7 @@ export async function embedMissing(maxBatches = 10): Promise<number> {
 
 export async function deleteSource(user: CurrentUser, id: string, ip: string) {
   const { f } = await load(id);
+  await assertDeletable(id);
   await db.transaction(async (tx) => {
     await tx.delete(sources).where(eq(sources.id, id));
     await tx.delete(files).where(eq(files.id, f.id));
@@ -213,7 +236,7 @@ export async function deleteSource(user: CurrentUser, id: string, ip: string) {
 }
 
 export async function listSources() {
-  return db.select({ id: sources.id, title: sources.title, sourceType: sources.sourceType, processingStatus: sources.processingStatus, processingError: sources.processingError, approvalStatus: sources.approvalStatus, pageMetadata: sources.pageMetadata, createdAt: sources.createdAt, subjectName: subjects.name, subjectId: subjects.id, sizeBytes: files.sizeBytes, fileName: files.originalName })
+  return db.select({ id: sources.id, title: sources.title, sourceType: sources.sourceType, processingStatus: sources.processingStatus, processingError: sources.processingError, approvalStatus: sources.approvalStatus, academicYear: sources.academicYear, sourceVersion: sources.sourceVersion, pageMetadata: sources.pageMetadata, createdAt: sources.createdAt, subjectName: subjects.name, subjectId: subjects.id, sizeBytes: files.sizeBytes, fileName: files.originalName })
     .from(sources).innerJoin(subjects, eq(subjects.id, sources.subjectId)).innerJoin(files, eq(files.id, sources.fileId)).orderBy(desc(sources.createdAt));
 }
 export async function sourceDetail(id: string, page = 1) {
@@ -222,14 +245,14 @@ export async function sourceDetail(id: string, page = 1) {
     db.select().from(pages).where(eq(pages.sourceId, id)).orderBy(asc(pages.pageNumber)).limit(size).offset((page - 1) * size),
     db.select({ total: count() }).from(pages).where(eq(pages.sourceId, id)),
     db.select({ missing: sql<number>`count(*) filter (where ${pages.extraction} = 'needs_reading')::int` }).from(pages).where(eq(pages.sourceId, id)),
-    db.select({ id: chapters.id, number: chapters.chapterNumber, title: chapters.title }).from(chapters).where(and(eq(chapters.subjectId, s.subjectId), eq(chapters.gradeId, s.gradeId))).orderBy(asc(chapters.chapterNumber)),
+    db.select({ id: chapters.id, number: chapters.chapterNumber, title: chapters.title }).from(chapters).where(and(eq(chapters.subjectId, s.subjectId), eq(chapters.gradeId, s.gradeId), sql`${chapters.sourceId} is not distinct from ${s.sourceVersion !== null ? s.id : null}::uuid`)).orderBy(asc(chapters.chapterNumber)),
     db.select({ n: count() }).from(chunks).where(eq(chunks.sourceId, id)),
   ]);
   return { source: s, file: { name: f.originalName, mime: f.mimeType, size: f.sizeBytes, id: f.id }, subject, pages: list, total, missing, chunks: n, page, pageCount: Math.max(1, Math.ceil(total / size)), chapters: chapterRows, semantic: await hasVector(pool()) };
 }
 /** Work left behind by a server that stopped in the middle. */
 export async function resumeProcessing(limit = 3) {
-  const stuck = await db.select({ id: sources.id }).from(sources).where(sql`${sources.processingStatus} = 'queued' or (${sources.processingStatus} = 'processing' and coalesce(${sources.heartbeatAt}, ${sources.createdAt}) < now() - interval '15 minutes')`).limit(limit);
+  const stuck = await db.select({ id: sources.id }).from(sources).where(sql`${sources.sourceVersion} is null and (${sources.processingStatus} = 'queued' or (${sources.processingStatus} = 'processing' and coalesce(${sources.heartbeatAt}, ${sources.createdAt}) < now() - interval '15 minutes'))`).limit(limit);
   for (const { id } of stuck) { await db.update(sources).set({ processingStatus: "queued" }).where(eq(sources.id, id)); await processSource(id); }
   return stuck.length;
 }

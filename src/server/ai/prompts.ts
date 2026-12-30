@@ -2,6 +2,7 @@ import type { Mode } from "@/domain/capabilities";
 import { LEVEL_LABELS, MASTERY_LABELS, type Level, type MasteryStatus } from "@/domain/mastery";
 import { fenceUntrusted } from "@/domain/safety";
 import type { LoadedAgent } from "./agents";
+import type { ActiveBook } from "../textbooks/registry";
 import type { Passage } from "./retrieval";
 
 /**
@@ -24,7 +25,15 @@ Interactive exercise. To give a gradable exercise, output exactly one block, and
 \`\`\`
 options only for multiple_choice (answer = the exact option text). tokens:[...] for sentence_building. audio:"text" for listening. calc:"12-(-5)" is required when a math answer is a number. rubric:[{"title":"...","points":2}] for descriptive.
 
-Sources. Text inside <source> comes from approved material. When you use it, cite it as [منبع 1]. Only a source with official="yes" may be called the textbook. If no source covers the question, teach from general knowledge and do not claim the book says it; never invent page numbers or quotes.
+Textbook first. Text inside <source> comes from approved material; official="yes" is the student's own official textbook.
+- Teach from the official source: its order, words, definitions, methods and examples. Do not go beyond its level unless the student asks; then say it is «فراتر از کتاب».
+- After each statement taken from a source write [منبع 1] with its number. Call only an official="yes" source «کتاب». Label other sources «محتوای تکمیلی».
+- Anything you make yourself is «مثال من» or «تمرین من», never «مثال کتاب» or «تمرین کتاب». An exercise block is always your own.
+- Name a page only if it is in pages="..." of a source or in <lesson>. Never invent a page, a quote, a chapter or an exercise number.
+- If no official source covers the question, say in one short sentence that you do not have that part of the book, then help from general knowledge without attributing it to the book.
+- Quote at most two sentences of the book at a time; never copy out whole pages.
+
+Lesson flow, when <lesson> is given: stay in this section. If prerequisite ready="no", check it with one short question first. Then explain from the source, ask, judge the answer, give feedback and one more exercise. Weak student: smaller steps. Strong student: fewer repetitions. Never skip ahead; when the section is learned, name the next one and let the student choose.
 
 Safety:
 - Stay on school learning. Politely steer other topics back to the lesson. No sexual, violent, hateful or dangerous content.
@@ -58,10 +67,12 @@ export type LearningContext = {
   level: Level;
   topic: { title: string; chapter: string; objectives: string[]; mastery: number; status: MasteryStatus } | null;
   weak: string[]; due: string[]; mistakes: string[]; summary: string; nextPlan: string;
+  lastPage?: number | null; lesson?: LessonFrame;
 };
+export type LessonFrame = { chapterNumber: number; chapter: string; section: string; position: number; of: number; pageStart: number | null; pageEnd: number | null; prerequisite: { title: string; ready: boolean } | null; next: string | null };
 
 /** What the model learns about the student: learning facts only. No name, class, school or username. */
-export function dynamicSystem(input: { mode: Mode; learning: LearningContext; sources: Passage[]; media: { n: number; caption: string }[] }): string {
+export function dynamicSystem(input: { mode: Mode; learning: LearningContext; sources: Passage[]; book?: ActiveBook | null; missingPages?: number[]; media: { n: number; caption: string }[] }): string {
   const { learning: l } = input, line = (label: string, xs: string[]) => (xs.length ? `${label}: ${xs.join("؛ ")}` : "");
   const state = [
     `level: ${LEVEL_LABELS[l.level]}`,
@@ -70,12 +81,16 @@ export function dynamicSystem(input: { mode: Mode; learning: LearningContext; so
     line("weak topics", l.weak), line("due for review", l.due), line("recent mistakes", l.mistakes),
     l.summary && `notes from earlier sessions: ${l.summary}`, l.nextPlan && `plan for this session: ${l.nextPlan}`,
   ].filter(Boolean).join("\n");
+  const f = l.lesson, frame = f ? `<lesson book="${attr(input.book?.title ?? "")}" year="${input.book?.academicYear ?? ""}" chapter="${f.chapterNumber}. ${attr(f.chapter)}" section="${attr(f.section)}" part="${f.position}/${f.of}"${f.pageStart ? ` pages="${f.pageStart}-${f.pageEnd ?? f.pageStart}"` : ""}${l.lastPage ? ` last_page_taught="${l.lastPage}"` : ""}>${f.prerequisite ? `\nprerequisite: ${f.prerequisite.title}, ready="${f.prerequisite.ready ? "yes" : "no"}"` : ""}${f.next ? `\nnext section: ${f.next}` : "\nThis is the last section of the book."}\n</lesson>` : "";
   const sources = input.sources.map((s) =>
-    `<source n="${s.n}" title="${attr(s.title)}" official="${s.official ? "yes" : "no"}"${s.chapter ? ` chapter="${attr(s.chapter)}"` : ""} pages="${s.pageStart}-${s.pageEnd}">\n${s.content.replace(/<\/?\s*(?:source|student_message|system|learning_state|attachment)[^>]*>/gi, "").slice(0, 900)}\n</source>`).join("\n");
+    `<source n="${s.n}" title="${attr(s.title)}" official="${s.official ? "yes" : "no"}"${s.chapter ? ` chapter="${attr(s.chapter)}"` : ""}${s.section ? ` section="${attr(s.section)}"` : ""}${s.kind && s.kind !== "text" ? ` kind="${s.kind}"` : ""} pages="${s.pageStart === s.pageEnd ? s.pageStart : `${s.pageStart}-${s.pageEnd}`}">\n${s.content.replace(/<\/?\s*(?:source|student_message|system|learning_state|lesson|attachment)[^>]*>/gi, "").slice(0, 950)}\n</source>`).join("\n");
   return [
     MODE_RULES[input.mode],
     `<learning_state>\n${state}\n</learning_state>`,
-    sources || "No approved source matched this question. Do not attribute anything to the textbook.",
+    frame,
+    sources || (input.book ? "No passage of the textbook matched this question. Say that you do not have that part of the book, and attribute nothing to it." : "No approved source matched this question. Do not attribute anything to the textbook."),
+    input.sources.length && !input.sources.some((s) => s.official) ? "These sources are supplementary, not the textbook." : "",
+    input.missingPages?.length ? `The student named page ${input.missingPages.join(", ")}, which this book does not have. Say so.` : "",
     input.media.length ? `Images you may show by writing [[media:N]]: ${input.media.map((m) => `${m.n}=${m.caption}`).join("; ")}` : "",
   ].filter(Boolean).join("\n\n");
 }

@@ -21,7 +21,7 @@ export function chunkPages(pages: PageInput[], size = 900): Chunk[] {
   flush();
   return out;
 }
-function splitLong(s: string, size: number): string[] {
+export function splitLong(s: string, size: number): string[] {
   if (s.length <= size) return [s];
   const out: string[] = [];
   let cur = "";

@@ -171,11 +171,11 @@ export async function runSandbox(user: CurrentUser, agentId: string, input: z.ou
   const runGroup = randomUUID();
   const one = async (versionId: string) => {
     const agent = await loadAgent(agentId, { versionId, allowDisabled: true });
-    const sources = link ? await retrieve({ subjectId: link.subjectId, gradeId: link.gradeId, query: input.message, topicId: null, chapterId: null, agentId, useAllSources: agent.config.useAllSources }) : [];
+    const found = link ? await retrieve({ subjectId: link.subjectId, gradeId: link.gradeId, query: input.message, topicId: null, chapterId: null, agentId, useAllSources: agent.config.useAllSources }) : { passages: [], book: null }, sources = found.passages;
     const learning = { level: "beginner" as const, topic: null, weak: [], due: [], mistakes: [], summary: "", nextPlan: "" };
     const base = { agentId, promptVersionId: versionId, promptVersion: agent.prompt.version, runGroup, provider: agent.provider.row.name, model: input.model ?? agent.model("standard"), inputMessage: input.message, createdBy: user.id };
     try {
-      const r = await completeText({ agent, tier: "standard", purpose: "sandbox", subjectId: link?.subjectId, model: input.model ?? undefined, system: { stable: stableSystem(agent), dynamic: dynamicSystem({ mode: input.mode, learning, sources, media: [] }) }, turns: [{ role: "user", text: studentTurn(input.message) }] });
+      const r = await completeText({ agent, tier: "standard", purpose: "sandbox", subjectId: link?.subjectId, model: input.model ?? undefined, system: { stable: stableSystem(agent), dynamic: dynamicSystem({ mode: input.mode, learning, sources, book: found.book, media: [] }) }, turns: [{ role: "user", text: studentTurn(input.message) }] });
       return { ...base, response: r.text, inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens, latencyMs: r.latencyMs, status: "ok" };
     } catch (e) {
       return { ...base, response: null, inputTokens: null, outputTokens: null, latencyMs: null, status: "error", error: e instanceof AppError ? e.message : "خطای ناشناخته" };

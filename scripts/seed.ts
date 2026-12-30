@@ -2,7 +2,7 @@
 import "./load-env";
 import { and, eq } from "drizzle-orm";
 import { db, pool, schema } from "../src/server/db";
-import { DEFAULT_AGENTS } from "../src/content/agents";
+import { DEFAULT_AGENTS, PROMPT_NOTE } from "../src/content/agents";
 import { seedBank } from "../src/content/bank";
 import { SUBJECTS } from "../src/content/curriculum";
 import { CLOUDFLARE_MODELS } from "../src/server/ai/providers/cloudflare";
@@ -37,16 +37,29 @@ async function main() {
   await db.insert(s.aiProviders).values({ name: "Cloudflare Workers AI", kind: "cloudflare" }).onConflictDoNothing();
   const [cf] = await db.select().from(s.aiProviders).where(eq(s.aiProviders.kind, "cloudflare"));
   await db.insert(s.aiModels).values(CLOUDFLARE_MODELS.map((m) => ({ providerId: cf.id, modelName: m.model, inputNeurons: String(m.inputNeurons), outputNeurons: String(m.outputNeurons), supportsImages: m.images }))).onConflictDoNothing();
+  let newPrompts = 0, drafts = 0;
   for (const a of DEFAULT_AGENTS) {
     const [agent] = await db.insert(s.aiAgents).values({ slug: a.slug, name: a.name, description: a.description, avatar: a.avatar, color: a.color }).onConflictDoNothing().returning({ id: s.aiAgents.id });
-    if (!agent) continue;
+    if (!agent) {
+      // An existing teacher gets the new version once. It is published only where nobody has changed the first one; otherwise it waits as a draft.
+      const [old] = await db.select().from(s.aiAgents).where(eq(s.aiAgents.slug, a.slug));
+      const had = await db.select().from(s.aiAgentPromptVersions).where(eq(s.aiAgentPromptVersions.agentId, old.id));
+      if (had.some((v) => v.changeNote === PROMPT_NOTE)) continue;
+      const untouched = had.length === 1 && had[0].createdBy === null, version = Math.max(0, ...had.map((v) => v.version)) + 1;
+      await db.transaction(async (tx) => {
+        if (untouched) await tx.update(s.aiAgentPromptVersions).set({ status: "archived" }).where(eq(s.aiAgentPromptVersions.id, had[0].id));
+        await tx.insert(s.aiAgentPromptVersions).values({ agentId: old.id, version, systemPrompt: a.systemPrompt, learningRules: a.learningRules, changeNote: PROMPT_NOTE, status: untouched ? "published" : "draft", ...(untouched ? { publishedAt: new Date() } : {}) });
+      });
+      if (untouched) newPrompts++; else drafts++;
+      continue;
+    }
     const [sub] = await db.select().from(s.subjects).where(eq(s.subjects.code, a.subject));
     const [primary] = await db.select().from(s.aiAgentSubjects).where(and(eq(s.aiAgentSubjects.subjectId, sub.id), eq(s.aiAgentSubjects.isPrimary, true)));
     await db.insert(s.aiAgentSubjects).values({ agentId: agent.id, subjectId: sub.id, gradeId: grade.id, isPrimary: !primary });
     // modelName stays null: the agent then follows AI_DEFAULT_MODEL.
     await db.insert(s.aiAgentConfigs).values({ agentId: agent.id, providerId: cf.id, temperature: a.temperature, maxOutputTokens: a.maxOutputTokens, capabilities: a.capabilities });
-    await db.insert(s.aiAgentPromptVersions).values({ agentId: agent.id, version: 1, systemPrompt: a.systemPrompt, learningRules: a.learningRules, changeNote: "نسخه اول", status: "published", publishedAt: new Date() });
+    await db.insert(s.aiAgentPromptVersions).values({ agentId: agent.id, version: 1, systemPrompt: a.systemPrompt, learningRules: a.learningRules, changeNote: PROMPT_NOTE, status: "published", publishedAt: new Date() });
   }
-  console.log(`seed: ok, topics: ${topicIds.size}, new questions: ${added}, default model: ${env().AI_DEFAULT_MODEL}`);
+  console.log(`seed: ok, topics: ${topicIds.size}, new questions: ${added}, default model: ${env().AI_DEFAULT_MODEL}, teacher prompts updated: ${newPrompts}, waiting as draft: ${drafts}`);
 }
 main().then(() => pool().end(), async (e) => { console.error("seed failed:", e.cause?.message ?? e.message); await pool().end().catch(() => {}); process.exit(1); });

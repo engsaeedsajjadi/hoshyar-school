@@ -46,5 +46,5 @@ export function redactPersonalData(text: string): { text: string; redacted: bool
 
 /** Untrusted text is fenced; the fence itself is removed from inside the text so it cannot be closed early. */
 export function fenceUntrusted(tag: string, text: string): string {
-  return `<${tag}>\n${text.replace(/<\/?\s*(?:student_message|source|attachment|student_file|system|learning_state|student_answer)[^>]*>/gi, "")}\n</${tag}>`;
+  return `<${tag}>\n${text.replace(/<\/?\s*(?:student_message|source|attachment|student_file|system|learning_state|lesson|student_answer)[^>]*>/gi, "")}\n</${tag}>`;
 }

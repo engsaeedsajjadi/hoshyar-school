@@ -1,10 +1,13 @@
 import { sql } from "drizzle-orm";
 import {
   boolean, customType, date, doublePrecision, index, integer, jsonb, numeric, pgEnum, pgTable,
-  primaryKey, text, timestamp, uniqueIndex, uuid,
+  primaryKey, text, timestamp, uniqueIndex, uuid, type AnyPgColumn,
 } from "drizzle-orm/pg-core";
 import type { Expected, QuestionContent, Rubric } from "@/domain/questions";
 import type { PlanData } from "@/domain/plan";
+import type { ReviewKey } from "@/domain/book-review";
+import type { BookIssue, OutlineChapter, TocEntry } from "@/domain/book-outline";
+import type { BlockKind } from "@/domain/book-text";
 
 const id = () => uuid("id").primaryKey().defaultRandom();
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: "date" });
@@ -41,6 +44,11 @@ export const gradedByEnum = pgEnum("graded_by", ["engine", "ai", "human"]);
 export const levelEnum = pgEnum("learning_level", ["unknown", "zero", "beginner", "intermediate", "advanced"]);
 export const mistakeStatusEnum = pgEnum("correction_status", ["open", "corrected"]);
 export const safetyStatusEnum = pgEnum("safety_status", ["open", "reviewed"]);
+/** "unchanged" ends a check that found the very file that is already stored */
+export const syncJobStatusEnum = pgEnum("sync_job_status", ["pending", "discovering", "downloading", "validating", "extracting", "indexing", "awaiting_review", "approved", "failed", "unchanged"]);
+export const syncJobKindEnum = pgEnum("sync_job_kind", ["sync", "import"]);
+export const bookStateEnum = pgEnum("book_version_state", ["candidate", "approved", "active", "historical", "rejected"]);
+export const outlineStatusEnum = pgEnum("outline_status", ["extracted", "verified"]);
 
 // ---------- organisation & people ----------
 export const schools = pgTable("schools", { id: id(), name: text("name").notNull(), createdAt: createdAt() });
@@ -129,7 +137,14 @@ export const curriculumChapters = pgTable("curriculum_chapters", {
   title: text("title").notNull(),
   /** true once a manager has compared the outline with the printed official book */
   outlineVerified: boolean("outline_verified").notNull().default(false),
-}, (t) => [uniqueIndex("chapters_uq").on(t.subjectId, t.gradeId, t.chapterNumber)]);
+  /** the textbook version this chapter was taken from; null for the suggested outline of the seed and for chapters typed by hand */
+  sourceId: uuid("source_id").references((): AnyPgColumn => curriculumSources.id, { onDelete: "restrict" }),
+  pageStart: integer("page_start"),
+  pageEnd: integer("page_end"),
+}, (t) => [
+  uniqueIndex("chapters_uq").on(t.subjectId, t.gradeId, t.chapterNumber).where(sql`${t.sourceId} is null`),
+  uniqueIndex("chapters_source_uq").on(t.sourceId, t.chapterNumber).where(sql`${t.sourceId} is not null`),
+]);
 
 export const curriculumTopics = pgTable("curriculum_topics", {
   id: id(),
@@ -140,11 +155,24 @@ export const curriculumTopics = pgTable("curriculum_topics", {
   learningObjectives: jsonb("learning_objectives").$type<string[]>().notNull().default([]),
   sequence: integer("sequence").notNull(),
   status: activeEnum("status").notNull().default("active"),
+  pageStart: integer("page_start"),
+  pageEnd: integer("page_end"),
 }, (t) => [index("topics_chapter_idx").on(t.chapterId, t.sequence)]);
+
+/**
+ * "This textbook section continues that earlier topic." Questions, mastery and
+ * conversations of the earlier topic stay where they are and are found through
+ * this link, so a new outline never erases what a student has done.
+ */
+export const curriculumTopicLinks = pgTable("curriculum_topic_links", {
+  topicId: uuid("topic_id").notNull().references(() => curriculumTopics.id, { onDelete: "cascade" }),
+  previousTopicId: uuid("previous_topic_id").notNull().references(() => curriculumTopics.id, { onDelete: "cascade" }),
+}, (t) => [primaryKey({ columns: [t.topicId, t.previousTopicId] }), index("topic_links_previous_idx").on(t.previousTopicId)]);
 
 export const files = pgTable("files", {
   id: id(),
-  ownerId: uuid("owner_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  /** null for a textbook that a scheduled check downloaded without anyone asking */
+  ownerId: uuid("owner_id").references(() => users.id, { onDelete: "cascade" }),
   purpose: filePurposeEnum("purpose").notNull(),
   storageKey: text("storage_key").notNull().unique(),
   originalName: text("original_name").notNull(),
@@ -165,7 +193,8 @@ export const uploads = pgTable("uploads", {
   createdAt: createdAt(),
 });
 
-export type PageMetadata = { pageCount?: number; bookTitle?: string; publisher?: string; edition?: string; pageOffset?: number };
+export type PageMetadata = { pageCount?: number; bookTitle?: string; /** name on the imprint page */ printedTitle?: string; publisher?: string; edition?: string; pageOffset?: number; offsetBasis?: "detected" | "manual" | "assumed" };
+export type ReviewChecklist = Partial<Record<ReviewKey, boolean>>;
 
 export const curriculumSources = pgTable("curriculum_sources", {
   id: id(),
@@ -185,7 +214,152 @@ export const curriculumSources = pgTable("curriculum_sources", {
   approvedBy: uuid("approved_by").references(() => users.id, { onDelete: "set null" }),
   approvedAt: ts("approved_at"),
   createdAt: createdAt(),
-}, (t) => [index("sources_subject_idx").on(t.subjectId, t.approvalStatus)]);
+  // ----- identity of an official textbook; one row is one version of one book -----
+  academicYear: text("academic_year"),
+  bookCode: text("book_code"),
+  officialTitle: text("official_title"),
+  publisher: text("publisher"),
+  edition: text("edition"),
+  /** page of the official catalog on which the book was found */
+  officialSourceUrl: text("official_source_url"),
+  /** address the file really came from, after redirects; null for a file that a manager uploaded */
+  actualDownloadUrl: text("actual_download_url"),
+  downloadedAt: ts("downloaded_at"),
+  lastCheckedAt: ts("last_checked_at"),
+  checksumSha256: text("checksum_sha256"),
+  /** listed: found in the official catalog. manual_url: official address typed by a manager. uploaded: file handed in by a manager */
+  publicationStatus: text("publication_status"),
+  sourceVersion: integer("source_version"),
+  syncStatus: syncJobStatusEnum("sync_status"),
+  lastSyncError: text("last_sync_error"),
+  /** validators of the download, so that an unchanged file is not fetched again */
+  httpEtag: text("http_etag"),
+  httpLastModified: text("http_last_modified"),
+  reviewChecklist: jsonb("review_checklist").$type<ReviewChecklist>().notNull().default({}),
+}, (t) => [
+  index("sources_subject_idx").on(t.subjectId, t.approvalStatus),
+  uniqueIndex("sources_version_uq").on(t.subjectId, t.gradeId, t.academicYear, t.sourceVersion).where(sql`${t.sourceVersion} is not null`),
+]);
+
+/** Where each textbook version stands. Exactly one can be active per subject, grade and year; the others stay as history. */
+export const curriculumSourceVersions = pgTable("curriculum_source_versions", {
+  sourceId: uuid("source_id").primaryKey().references(() => curriculumSources.id, { onDelete: "cascade" }),
+  subjectId: uuid("subject_id").notNull().references(() => subjects.id, { onDelete: "restrict" }),
+  gradeId: uuid("grade_id").notNull().references(() => grades.id, { onDelete: "restrict" }),
+  academicYear: text("academic_year").notNull(),
+  version: integer("version").notNull(),
+  state: bookStateEnum("state").notNull().default("candidate"),
+  activatedAt: ts("activated_at"),
+  activatedBy: uuid("activated_by").references(() => users.id, { onDelete: "set null" }),
+  deactivatedAt: ts("deactivated_at"),
+  createdAt: createdAt(),
+}, (t) => [uniqueIndex("book_active_uq").on(t.subjectId, t.gradeId, t.academicYear).where(sql`${t.state} = 'active'`)]);
+
+/** The contents page exactly as it was read, next to the outline built from it. */
+export const textbookOutlines = pgTable("textbook_outlines", {
+  sourceId: uuid("source_id").primaryKey().references(() => curriculumSources.id, { onDelete: "cascade" }),
+  toc: jsonb("toc").$type<TocEntry[]>().notNull().default([]),
+  tocPdfPages: jsonb("toc_pdf_pages").$type<number[]>().notNull().default([]),
+  chapters: jsonb("chapters").$type<OutlineChapter[]>().notNull().default([]),
+  issues: jsonb("issues").$type<BookIssue[]>().notNull().default([]),
+  status: outlineStatusEnum("status").notNull().default("extracted"),
+  edited: boolean("edited").notNull().default(false),
+  verifiedBy: uuid("verified_by").references(() => users.id, { onDelete: "set null" }),
+  verifiedAt: ts("verified_at"),
+  updatedAt: updatedAt(),
+});
+
+export type CatalogDownload = { url: string; label: string };
+/** What the official catalog says about a book. Nothing here is guessed: a field that the page does not show stays null. */
+export const textbookCatalog = pgTable("textbook_catalog", {
+  id: id(),
+  gradeId: uuid("grade_id").notNull().references(() => grades.id, { onDelete: "restrict" }),
+  subjectId: uuid("subject_id").notNull().references(() => subjects.id, { onDelete: "restrict" }),
+  academicYear: text("academic_year"),
+  level: text("level"),
+  bookCode: text("book_code"),
+  title: text("title").notNull(),
+  publisher: text("publisher"),
+  edition: text("edition"),
+  /** student_book, workbook or teacher_guide */
+  bookKind: text("book_kind").notNull().default("student_book"),
+  pageUrl: text("page_url").notNull().unique(),
+  downloads: jsonb("downloads").$type<CatalogDownload[]>().notNull().default([]),
+  enteredBy: uuid("entered_by").references(() => users.id, { onDelete: "set null" }),
+  firstSeenAt: ts("first_seen_at").notNull().defaultNow(),
+  lastSeenAt: ts("last_seen_at").notNull().defaultNow(),
+}, (t) => [index("catalog_book_idx").on(t.gradeId, t.subjectId, t.academicYear)]);
+
+/** Hosts that the official catalog itself sent us to. A download from one needs a manager's approval first. */
+export const officialDownloadHosts = pgTable("official_download_hosts", {
+  host: text("host").primaryKey(),
+  seenOn: text("seen_on").notNull(),
+  firstSeenAt: ts("first_seen_at").notNull().defaultNow(),
+  approvedAt: ts("approved_at"),
+  approvedBy: uuid("approved_by").references(() => users.id, { onDelete: "set null" }),
+});
+
+export type JobProgress = { done?: number; total?: number; note?: string };
+/** Durable work: the state is in this row, so any server can go on where another one stopped. */
+export const curriculumSyncJobs = pgTable("curriculum_sync_jobs", {
+  id: id(),
+  kind: syncJobKindEnum("kind").notNull(),
+  status: syncJobStatusEnum("status").notNull().default("pending"),
+  academicYear: text("academic_year").notNull(),
+  gradeId: uuid("grade_id").notNull().references(() => grades.id, { onDelete: "restrict" }),
+  subjectId: uuid("subject_id").notNull().references(() => subjects.id, { onDelete: "restrict" }),
+  sourceId: uuid("source_id").references(() => curriculumSources.id, { onDelete: "cascade" }),
+  catalogId: uuid("catalog_id").references(() => textbookCatalog.id, { onDelete: "set null" }),
+  /** set when a manager chose or typed the address; otherwise filled in by discovery */
+  downloadUrl: text("download_url"),
+  /** admin, schedule or upload */
+  trigger: text("trigger").notNull(),
+  requestedBy: uuid("requested_by").references(() => users.id, { onDelete: "set null" }),
+  attempts: integer("attempts").notNull().default(0),
+  nextRunAt: ts("next_run_at").notNull().defaultNow(),
+  lockedBy: text("locked_by"),
+  leaseUntil: ts("lease_until"),
+  heartbeatAt: ts("heartbeat_at"),
+  progress: jsonb("progress").$type<JobProgress>().notNull().default({}),
+  errorCode: text("error_code"),
+  errorMessage: text("error_message"),
+  /** the stage in which it failed, so that "try again" goes on from there */
+  failedStage: syncJobStatusEnum("failed_stage"),
+  createdAt: createdAt(),
+  finishedAt: ts("finished_at"),
+}, (t) => [
+  index("sync_jobs_due_idx").on(t.status, t.nextRunAt),
+  uniqueIndex("sync_jobs_open_uq").on(t.subjectId, t.gradeId, t.academicYear).where(sql`${t.status} in ('pending','discovering','downloading','validating','extracting','indexing')`),
+]);
+
+export const curriculumSyncLogs = pgTable("curriculum_sync_logs", {
+  id: id(),
+  jobId: uuid("job_id").notNull().references(() => curriculumSyncJobs.id, { onDelete: "cascade" }),
+  level: text("level").notNull().default("info"),
+  stage: syncJobStatusEnum("stage").notNull(),
+  code: text("code").notNull(),
+  message: text("message").notNull(),
+  detail: jsonb("detail").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: createdAt(),
+}, (t) => [index("sync_logs_job_idx").on(t.jobId, t.createdAt)]);
+
+/** Real questions of an approved book with an answer that a person has checked. Kept in the database only, never in the repository. */
+export const textbookQuestions = pgTable("textbook_questions", {
+  id: id(),
+  sourceId: uuid("source_id").notNull().references(() => curriculumSources.id, { onDelete: "cascade" }),
+  page: integer("page").notNull(),
+  question: text("question").notNull(),
+  answer: text("answer").notNull(),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+  createdAt: createdAt(),
+  /** result of the last run against the real teacher */
+  lastRunAt: ts("last_run_at"),
+  lastReply: text("last_reply"),
+  lastChecks: jsonb("last_checks").$type<{ grounded: boolean; pageCorrect: boolean; answerFound: boolean | null; pageClaimsRemoved: number } | null>(),
+  /** the educator's own judgement of that reply */
+  humanVerdict: text("human_verdict"),
+  humanNote: text("human_note").notNull().default(""),
+}, (t) => [index("textbook_questions_idx").on(t.sourceId, t.page)]);
 
 export const sourcePages = pgTable("source_pages", {
   id: id(),
@@ -196,6 +370,15 @@ export const sourcePages = pgTable("source_pages", {
   chapterId: uuid("chapter_id").references(() => curriculumChapters.id, { onDelete: "set null" }),
   topicId: uuid("topic_id").references(() => curriculumTopics.id, { onDelete: "set null" }),
   edited: boolean("edited").notNull().default(false),
+  /** position in the file; `pageNumber` is the number printed on the page */
+  pdfPage: integer("pdf_page"),
+  /** 0 to 100 from local OCR; null when the reader reports none */
+  confidence: doublePrecision("confidence"),
+  /** ok, needs_review, reviewed or no_text (a person confirmed that the page has nothing to read) */
+  review: text("review").notNull().default("ok"),
+  issues: jsonb("issues").$type<string[]>().notNull().default([]),
+  ocrAttempts: integer("ocr_attempts").notNull().default(0),
+  ocrError: text("ocr_error"),
 }, (t) => [uniqueIndex("source_pages_uq").on(t.sourceId, t.pageNumber)]);
 
 /** The pgvector column `embedding` is added by a conditional migration, so it is not declared here. */
@@ -209,6 +392,7 @@ export const sourceChunks = pgTable("source_chunks", {
   pageEnd: integer("page_end").notNull(),
   chunkIndex: integer("chunk_index").notNull(),
   content: text("content").notNull(),
+  kind: text("kind").$type<BlockKind>().notNull().default("text"),
   contentNorm: text("content_norm").notNull(),
   tsv: tsvector("tsv").generatedAlwaysAs(sql`to_tsvector('simple', content_norm)`),
   embeddingModel: text("embedding_model"),
@@ -356,10 +540,13 @@ export const conversations = pgTable("conversations", {
   updatedAt: updatedAt(),
 }, (t) => [index("conversations_student_idx").on(t.studentId, t.subjectId, t.updatedAt)]);
 
-export type SourceRef = { n: number; sourceId: string; title: string; official: boolean; chapter: string | null; pageStart: number; pageEnd: number };
+export type SourceRef = { n: number; sourceId: string; title: string; official: boolean; chapter: string | null; pageStart: number; pageEnd: number; section?: string | null; kind?: BlockKind; academicYear?: string | null };
+/** book: cites the active textbook. supplement: only extra material. offered: passages were given but not cited. none: nothing approved matched. no_book: no textbook is active */
+export type Grounding = "book" | "supplement" | "offered" | "none" | "no_book";
 export type MessageMeta = {
   sources?: SourceRef[]; exerciseIds?: string[]; mediaIds?: string[]; mode?: string; partial?: boolean; error?: string;
   safety?: string; cached?: boolean; model?: string; promptVersion?: number; kind?: "exercise_result" | "opening"; redacted?: boolean;
+  grounding?: Grounding; removedPageClaims?: number; mathNotes?: string[];
 };
 
 export const messages = pgTable("messages", {
@@ -388,6 +575,8 @@ export const learningProfiles = pgTable("learning_profiles", {
   lastTopicId: uuid("last_topic_id").references(() => curriculumTopics.id, { onDelete: "set null" }),
   learningSummary: text("learning_summary").notNull().default(""),
   nextSessionPlan: text("next_session_plan").notNull().default(""),
+  /** last textbook page that was taught in the last topic */
+  lastPage: integer("last_page"),
   placementCompletedAt: ts("placement_completed_at"),
   updatedAt: updatedAt(),
 }, (t) => [uniqueIndex("profiles_uq").on(t.studentId, t.subjectId)]);

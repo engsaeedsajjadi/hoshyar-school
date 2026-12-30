@@ -14,6 +14,7 @@ import { MODES, MODE_KEYS, type Mode } from "@/domain/capabilities";
 import { ApiError, call, streamCall } from "@/lib/client";
 import { shrinkImage } from "@/lib/image";
 import { cn, fa } from "@/lib/utils";
+import type { Grounding } from "@/server/db/schema";
 import type { ChatEvent } from "@/server/ai/orchestrator";
 import type { AttemptView } from "@/server/services/assessments";
 import type { ConversationView, SubjectMap } from "@/server/services/student-home";
@@ -118,7 +119,7 @@ export function Classroom(p: Props) {
         </div>
         <div className="mx-auto flex max-w-3xl gap-2 px-3 pb-2 sm:px-4">
           <Select aria-label="حالت آموزش" value={mode} onChange={(e) => setMode(e.target.value as Mode)} className="min-h-10 min-w-0 flex-1 text-sm">{MODE_KEYS.map((m) => <option key={m} value={m}>{MODES[m].label}</option>)}</Select>
-          <Select aria-label="مبحث" value={topicId ?? ""} onChange={(e) => setTopicId(e.target.value)} className="min-h-10 min-w-0 flex-[1.4] text-sm">{p.chapters.map((c) => <optgroup key={c.id} label={c.title}>{c.topics.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}</optgroup>)}</Select>
+          <Select aria-label="مبحث" value={topicId ?? ""} onChange={(e) => setTopicId(e.target.value)} className="min-h-10 min-w-0 flex-[1.4] text-sm">{p.chapters.map((c) => <optgroup key={c.id} label={c.fromBook && c.number ? `${fa(c.number)}. ${c.title}` : c.title}>{c.topics.map((t) => <option key={t.id} value={t.id}>{t.title}{t.pageStart ? ` (صفحه ${fa(t.pageStart)})` : ""}</option>)}</optgroup>)}</Select>
         </div>
       </header>
 
@@ -190,14 +191,26 @@ const Message = React.memo(function Message({ m, teacher, lang, exercises, media
         {m.streaming ? <p className="typing flex items-center gap-1.5 text-soft">{queue ? <>معلم‌ها سرشان شلوغ است. نوبت تو: {fa(queue)}</> : <><span className="size-2 rounded-full bg-tone" /><span className="size-2 rounded-full bg-tone" /><span className="size-2 rounded-full bg-tone" /></>}</p> : null}
         {m.metadata.partial && !m.streaming ? <p className="text-sm text-warn">این پاسخ نیمه‌کاره ماند. بنویس «ادامه بده».</p> : null}
         {m.metadata.sources?.length ? <Sources list={m.metadata.sources} /> : null}
+        {!m.streaming && m.metadata.grounding && GROUNDING_NOTE[m.metadata.grounding] ? <p className="text-sm text-soft">{GROUNDING_NOTE[m.metadata.grounding]}</p> : null}
         {say ? <Speak text={say} lang="en" label="شنیدن انگلیسی" /> : null}
       </div></div>
   );
 });
-/** Which approved source a statement came from. Official book and extra material never look the same. */
+/** Which approved source a statement came from. The textbook and extra material never look the same. */
 function Sources({ list }: { list: NonNullable<Msg["metadata"]["sources"]> }) {
-  return <ul className="space-y-1 border-s-3 border-tone ps-3 text-sm" aria-label="منبع‌ها">{list.map((s) => <li key={s.n} className="flex flex-wrap items-center gap-x-1.5"><BookMarked className="size-4 text-tone" aria-hidden /><b>منبع {fa(s.n)}: {s.title}</b><span className="text-soft">{s.official ? "کتاب رسمی" : "محتوای تکمیلی، نه کتاب رسمی"}{s.chapter ? `، ${s.chapter}` : ""}، صفحه {fa(s.pageStart)}{s.pageEnd !== s.pageStart ? ` تا ${fa(s.pageEnd)}` : ""}</span></li>)}</ul>;
+  const books = list.filter((s) => s.official), more = list.filter((s) => !s.official), pages = (s: (typeof list)[number]) => `${fa(s.pageStart)}${s.pageEnd !== s.pageStart ? ` تا ${fa(s.pageEnd)}` : ""}`;
+  // Passages of one chapter make one reference with several pages.
+  const groups: (typeof books)[] = [];
+  for (const s of books) { const g = groups.find((x) => x[0].title === s.title && x[0].chapter === s.chapter); if (g) g.push(s); else groups.push([s]); }
+  return (
+    <div className="space-y-2 text-sm" aria-label="منبع‌ها" role="group">
+      {groups.map((g) => <dl key={`${g[0].title}${g[0].chapter}`} className="rounded-e-lg border-s-3 border-tone bg-tone-soft/50 px-3 py-2"><dt className="flex items-center gap-1.5 font-bold text-tone-ink"><BookMarked className="size-4" aria-hidden />منبع درس</dt><dd>{g[0].title}</dd>{g[0].chapter ? <dd><span className="text-soft">فصل: </span><bdi>{g[0].chapter}</bdi></dd> : null}<dd><span className="text-soft">صفحه: </span>{[...new Set(g.map(pages))].join("، ")}</dd></dl>)}
+      {more.length ? <p className="border-s-3 border-line ps-3 text-soft">محتوای تکمیلی، نه کتاب درسی: {more.map((s) => `${s.title}، صفحه ${pages(s)}`).join("؛ ")}</p> : null}
+    </div>
+  );
 }
+/** Says so when a reply does not come from the textbook, so that the student never has to guess. */
+const GROUNDING_NOTE: Partial<Record<Grounding, string>> = { supplement: "این پاسخ از محتوای تکمیلی است، نه از کتاب درسی.", none: "این بخش در کتاب درسی پیدا نشد. پاسخ از دانش عمومی معلم هوشمند است.", no_book: "کتاب درسی این درس هنوز در سامانه تأیید نشده است. پاسخ از دانش عمومی معلم هوشمند است." };
 function Picture({ item }: { item?: { fileId: string; caption: string } }) {
   if (!item) return <Skeleton className="h-40 w-full max-w-md" />;
   return <figure className="max-w-md"><img src={`/api/files/${item.fileId}`} alt={item.caption} className="rounded-xl border border-line" /><figcaption className="mt-1 text-sm text-soft">{item.caption}</figcaption></figure>;
@@ -205,5 +218,5 @@ function Picture({ item }: { item?: { fileId: string; caption: string } }) {
 function Exercise({ id, attempt, onExercise, onLoad }: { id: string; attempt?: AttemptView; onExercise: (id: string, status: string) => void; onLoad: (id: string) => Promise<void> }) {
   if (!attempt) return <div className="rounded-2xl border-2 border-tone/30 bg-white p-4"><Skeleton className="h-24" /><Button size="sm" variant="ghost" onClick={() => void onLoad(id)}>باز کردن تمرین</Button></div>;
   const item = attempt.items[0];
-  return <section aria-label="تمرین" className="rounded-2xl border-2 border-tone/40 bg-white p-4"><p className="mb-3 flex items-center gap-2 text-sm font-bold text-tone-ink"><Tile status={item.result?.status === "correct" ? "mastered" : "learning"} className="size-5" />تمرین</p><GuidedQuestion attemptId={attempt.id} question={item.question} initial={item.result} onResult={(r) => { if (!r.canRetry) onExercise(id, r.status); }} /></section>;
+  return <section aria-label="تمرین" className="rounded-2xl border-2 border-tone/40 bg-white p-4"><p className="mb-3 flex items-center gap-2 text-sm font-bold text-tone-ink"><Tile status={item.result?.status === "correct" ? "mastered" : "learning"} className="size-5" />تمرین معلم<span className="font-normal text-soft">، از کتاب نیست</span></p><GuidedQuestion attemptId={attempt.id} question={item.question} initial={item.result} onResult={(r) => { if (!r.canRetry) onExercise(id, r.status); }} /></section>;
 }

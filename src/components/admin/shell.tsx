@@ -2,7 +2,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Activity, BookOpen, Bot, ClipboardCheck, ClipboardList, Files, Gauge, KeyRound, LayoutDashboard, ListChecks, LogOut, Menu, PlugZap, School, ScrollText, Settings, ShieldAlert, UserCog, UserRound, UsersRound, X } from "lucide-react";
+import { Activity, BookOpen, Bot, ClipboardCheck, ClipboardList, Files, Gauge, KeyRound, LayoutDashboard, ListChecks, LibraryBig, LogOut, Menu, PlugZap, School, ScrollText, Settings, ShieldAlert, UserCog, UserRound, UsersRound, X } from "lucide-react";
 import { logout } from "@/components/account-actions";
 import { Logo } from "@/components/learn/avatar";
 import { Button } from "@/components/ui";
@@ -11,15 +11,17 @@ import { cn, fa } from "@/lib/utils";
 
 const NAV: { title: string; items: { href: string; label: string; icon: typeof Bot; need: Permission; count?: "safety" | "grading" | "requests" }[] }[] = [
   { title: "مدرسه", items: [{ href: "/admin", label: "نمای کلی", icon: LayoutDashboard, need: "reports.read" }, { href: "/admin/students", label: "دانش‌آموزان", icon: UsersRound, need: "reports.read" }, { href: "/admin/classes", label: "کلاس‌ها", icon: School, need: "reports.read" }, { href: "/admin/requests", label: "درخواست رمز", icon: KeyRound, need: "students.manage", count: "requests" }] },
-  { title: "آموزش", items: [{ href: "/admin/curriculum", label: "درس‌ها و مبحث‌ها", icon: BookOpen, need: "curriculum.manage" }, { href: "/admin/sources", label: "کتاب‌ها و منابع", icon: Files, need: "curriculum.manage" }, { href: "/admin/questions", label: "بانک سؤال", icon: ListChecks, need: "questions.manage" }, { href: "/admin/assignments", label: "تکلیف‌ها", icon: ClipboardList, need: "assignments.manage" }, { href: "/admin/grading", label: "تصحیح", icon: ClipboardCheck, need: "grading.review", count: "grading" }] },
+  { title: "آموزش", items: [{ href: "/admin/curriculum", label: "درس‌ها و مبحث‌ها", icon: BookOpen, need: "curriculum.manage" }, { href: "/admin/curriculum/sync", label: "کتاب‌های رسمی", icon: LibraryBig, need: "curriculum.manage" }, { href: "/admin/sources", label: "کتاب‌ها و منابع", icon: Files, need: "curriculum.manage" }, { href: "/admin/questions", label: "بانک سؤال", icon: ListChecks, need: "questions.manage" }, { href: "/admin/assignments", label: "تکلیف‌ها", icon: ClipboardList, need: "assignments.manage" }, { href: "/admin/grading", label: "تصحیح", icon: ClipboardCheck, need: "grading.review", count: "grading" }] },
   { title: "هوش مصنوعی", items: [{ href: "/admin/ai-teachers", label: "معلم‌های هوشمند", icon: Bot, need: "agents.manage" }, { href: "/admin/providers", label: "ارائه‌دهنده و مدل", icon: PlugZap, need: "agents.manage" }, { href: "/admin/usage", label: "مصرف و سهمیه", icon: Gauge, need: "usage.read" }, { href: "/admin/safety", label: "ایمنی", icon: ShieldAlert, need: "safety.review", count: "safety" }] },
   { title: "سامانه", items: [{ href: "/admin/staff", label: "کارکنان", icon: UserCog, need: "staff.manage" }, { href: "/admin/audit", label: "رویدادها", icon: ScrollText, need: "audit.read" }, { href: "/admin/settings", label: "تنظیمات", icon: Settings, need: "settings.manage" }, { href: "/admin/account", label: "حساب من", icon: UserRound, need: "reports.read" }] },
 ];
 export function AdminShell({ user, counts, children }: { user: { fullName: string; role: Role }; counts: Partial<Record<"safety" | "grading" | "requests", number>>; children: React.ReactNode }) {
   const path = usePathname(), [open, setOpen] = React.useState(false);
   const nav = NAV.map((g) => ({ ...g, items: g.items.filter((i) => can(user.role, i.need)) })).filter((g) => g.items.length);
+  // The most exact entry is the current one: the textbook pages lie under the curriculum page.
+  const current = nav.flatMap((g) => g.items.map((i) => i.href)).filter((h) => path === h || (h !== "/admin" && path.startsWith(`${h}/`))).concat(path.startsWith("/admin/curriculum/books/") ? ["/admin/curriculum/sync"] : []).sort((a, b) => b.length - a.length)[0];
   const list = (
-    <nav aria-label="بخش‌های مدیریت" className="space-y-5">{nav.map((g) => <div key={g.title}><p className="mb-1 px-3 text-sm text-white/60">{g.title}</p><ul>{g.items.map((i) => { const on = i.href === "/admin" ? path === i.href : path.startsWith(i.href), n = i.count ? counts[i.count] : 0; return <li key={i.href}><Link href={i.href} onClick={() => setOpen(false)} aria-current={on ? "page" : undefined} className={cn("flex min-h-11 items-center gap-3 rounded-lg px-3 text-white/85 hover:bg-white/8", on && "bg-white font-bold text-navy hover:bg-white")}><i.icon className="size-5 shrink-0" aria-hidden />{i.label}{n ? <span className="ms-auto rounded-md bg-bad px-1.5 text-sm font-bold text-white">{fa(n)}</span> : null}</Link></li>; })}</ul></div>)}</nav>
+    <nav aria-label="بخش‌های مدیریت" className="space-y-5">{nav.map((g) => <div key={g.title}><p className="mb-1 px-3 text-sm text-white/60">{g.title}</p><ul>{g.items.map((i) => { const on = i.href === current, n = i.count ? counts[i.count] : 0; return <li key={i.href}><Link href={i.href} onClick={() => setOpen(false)} aria-current={on ? "page" : undefined} className={cn("flex min-h-11 items-center gap-3 rounded-lg px-3 text-white/85 hover:bg-white/8", on && "bg-white font-bold text-navy hover:bg-white")}><i.icon className="size-5 shrink-0" aria-hidden />{i.label}{n ? <span className="ms-auto rounded-md bg-bad px-1.5 text-sm font-bold text-white">{fa(n)}</span> : null}</Link></li>; })}</ul></div>)}</nav>
   );
   return (
     <div className="lg:grid lg:grid-cols-[16rem_1fr]">

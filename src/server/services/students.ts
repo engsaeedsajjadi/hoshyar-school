@@ -21,6 +21,7 @@ export const studentSchema = z.object({
 });
 export type StudentInput = z.output<typeof studentSchema>;
 
+export const listGrades = () => db.select({ id: grades.id, number: grades.number, title: grades.title }).from(grades).orderBy(grades.number);
 export async function gradeSeven() {
   const [g] = await db.select().from(grades).where(eq(grades.number, 7));
   if (!g) throw badRequest("پایه هفتم در پایگاه داده نیست. دستور db:seed را اجرا کنید.", "not_seeded");

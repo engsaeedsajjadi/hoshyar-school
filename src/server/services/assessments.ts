@@ -8,7 +8,7 @@ import { DEFAULT_RUBRIC, attemptScore, gradeWithEngine, round2 } from "@/domain/
 import { placementResult, placementShouldStop } from "@/domain/mastery";
 import { describeExpected, type PublicQuestion, type QuestionInput } from "@/domain/questions";
 import { localDay, dayStart, addDays } from "@/domain/calendar";
-import { closeTopics, recordOutcomes, subjectByCode, syllabus, type Outcome, type Subject } from "./learning";
+import { closeTopics, questionTopics, recordOutcomes, subjectByCode, syllabus, toCurrent, type Outcome, type Subject } from "./learning";
 
 const { assessments, assessmentQuestions: aq, assessmentAttempts: attempts, assessmentAnswers: answers, questions, learningProfiles, students, assignments, subjects, curriculumTopics, topicMastery } = schema;
 
@@ -27,11 +27,12 @@ type Actor = { studentId: string; gradeId: string };
 /** Picks bank questions: unseen first, then those answered longest ago; difficulty near the student's mastery. */
 async function pickQuestions(studentId: string, topicIds: string[], count: number, opts: { maxPerTopic?: number } = {}) {
   if (!topicIds.length) return [];
+  const from = await questionTopics(topicIds);
   const { rows } = await db.execute<{ id: string; topic_id: string }>(sql`
-    select q.id, q.topic_id from ${questions} q
+    select q.id, w.to_id as topic_id from (values ${sql.join([...from].map(([a, b]) => sql`(${a}::uuid, ${b}::uuid)`), sql`, `)}) w(from_id, to_id) join ${questions} q on q.topic_id = w.from_id
     left join lateral (select max(a.answered_at) as at from ${answers} a join ${attempts} t on t.id = a.attempt_id join ${aq} x on x.id = a.question_id where t.student_id = ${studentId} and x.bank_question_id = q.id) seen on true
-    left join ${topicMastery} m on m.topic_id = q.topic_id and m.student_id = ${studentId}
-    where q.status = 'active' and q.topic_id in (${sql.join(topicIds.map((t) => sql`${t}::uuid`), sql`, `)})
+    left join ${topicMastery} m on m.topic_id = w.to_id and m.student_id = ${studentId}
+    where q.status = 'active'
     order by seen.at asc nulls first, abs(q.difficulty - (case when coalesce(m.mastery_score, 0) < 40 then 1 when m.mastery_score < 75 then 2 else 3 end)), random()`);
   // Spread over topics instead of filling up from the first one.
   const byTopic = new Map<string, string[]>();
@@ -40,7 +41,7 @@ async function pickQuestions(studentId: string, topicIds: string[], count: numbe
   for (let round = 0; picked.length < count && round < (opts.maxPerTopic ?? count); round++)
     for (const t of topicIds) { const id = byTopic.get(t)?.[round]; if (id && picked.length < count) picked.push(id); }
   const found = picked.length ? await db.select().from(questions).where(inArray(questions.id, picked)) : [];
-  return picked.map((id) => found.find((q) => q.id === id)!);
+  return picked.map((id) => { const q = found.find((x) => x.id === id)!; return { ...q, topicId: from.get(q.topicId)! }; });
 }
 
 type NewQuestion = { bankQuestionId: string | null; topicId: string | null } & QuestionInput;
@@ -73,6 +74,12 @@ export async function startAssessment(actor: Actor, input: StartInput): Promise<
   }
 
   const list = await syllabus(subject.id, actor.gradeId);
+  // An assignment or a link may still name a topic of the outline before the textbook.
+  if (topicId && !list.some((t) => t.id === topicId)) topicId = (await toCurrent([topicId], list)).get(topicId) ?? topicId;
+  if (chapterId && !list.some((t) => t.chapterId === chapterId)) {
+    const old = await db.select({ id: curriculumTopics.id }).from(curriculumTopics).where(eq(curriculumTopics.chapterId, chapterId)), now = new Set((await toCurrent(old.map((o) => o.id), list)).values());
+    chapterId = list.find((t) => now.has(t.id))?.chapterId ?? chapterId;
+  }
   const [profile] = await db.select().from(learningProfiles).where(and(eq(learningProfiles.studentId, actor.studentId), eq(learningProfiles.subjectId, subject.id)));
   if (kind === "placement" && profile?.placementCompletedAt) throw conflict("آزمون تعیین سطح این درس را داده‌ای.", "already_done");
 
@@ -137,8 +144,9 @@ export async function startAssessment(actor: Actor, input: StartInput): Promise<
 
 /** Placement uses only question types that the engine can grade alone, so a result never waits for anyone. */
 async function placementQuestions(topicIds: string[], count: number) {
-  const rows = await db.select().from(questions).where(and(inArray(questions.topicId, topicIds), eq(questions.status, "active"), sql`${questions.expected}->>'kind' <> 'open'`, sql`coalesce(${questions.expected}->>'open', 'false') <> 'true'`, sql`${questions.content}->>'audioText' is null`, ne(questions.type, "true_false")))
-    .orderBy(sql`${questions.difficulty} = 3`, sql`random()`);
+  const from = await questionTopics(topicIds);
+  const rows = (await db.select().from(questions).where(and(inArray(questions.topicId, [...from.keys()]), eq(questions.status, "active"), sql`${questions.expected}->>'kind' <> 'open'`, sql`coalesce(${questions.expected}->>'open', 'false') <> 'true'`, sql`${questions.content}->>'audioText' is null`, ne(questions.type, "true_false")))
+    .orderBy(sql`${questions.difficulty} = 3`, sql`random()`)).map((q) => ({ ...q, topicId: from.get(q.topicId)! }));
   const out: typeof rows = [];
   for (const level of [1, 2]) { const q = rows.find((r) => r.difficulty === level && !out.some((o) => o.topicId === r.topicId && topicIds.length > 1)) ?? rows.find((r) => !out.includes(r)); if (q && out.length < count) out.push(q); }
   return out;
@@ -242,9 +250,10 @@ const plain = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 120);
 async function placementRows(tx: Tx, assessmentId: string, attemptId: string, gradeId: string, subjectId: string) {
   const list = await syllabus(subjectId, gradeId, tx), chapterIds = [...new Set(list.map((t) => t.chapterId))];
   const rows = await tx.select({ q: aq, a: answers }).from(aq).leftJoin(answers, and(eq(answers.questionId, aq.id), eq(answers.attemptId, attemptId))).where(eq(aq.assessmentId, assessmentId)).orderBy(asc(aq.sequence));
+  const now = await toCurrent(rows.flatMap((r) => (r.q.topicId ? [r.q.topicId] : [])), list, tx);
   return {
     list, chapterIds, unanswered: rows.filter((r) => !r.a).length,
-    answers: rows.filter((r) => r.a).map((r) => ({ chapterIndex: chapterIds.indexOf(list.find((t) => t.id === r.q.topicId)?.chapterId ?? ""), ratio: (r.a!.score ?? 0) / r.q.score })),
+    answers: rows.filter((r) => r.a).map((r) => ({ chapterIndex: chapterIds.indexOf(list.find((t) => t.id === now.get(r.q.topicId ?? ""))?.chapterId ?? ""), ratio: (r.a!.score ?? 0) / r.q.score })),
   };
 }
 
@@ -283,7 +292,8 @@ async function finalize(tx: Tx, actor: Actor, attemptId: string) {
   if (e.kind === "placement" && !t.completedAt) {
     const p = await placementRows(tx, e.id, attemptId, actor.gradeId, e.subjectId);
     const { startChapterIndex, level } = placementResult(p.chapterIds.length, p.answers);
-    const start = p.list.find((x) => x.chapterId === p.chapterIds[startChapterIndex]);
+    // With an active textbook every student begins at its beginning; the level then sets the pace.
+    const start = p.list[0]?.sourceId ? p.list[0] : p.list.find((x) => x.chapterId === p.chapterIds[startChapterIndex]);
     await tx.update(learningProfiles).set({ initialLevel: level, currentLevel: level, startTopicId: start?.id ?? null, placementCompletedAt: new Date() }).where(and(eq(learningProfiles.studentId, actor.studentId), eq(learningProfiles.subjectId, e.subjectId)));
     const { rows: [{ open }] } = await tx.execute<{ open: number }>(sql`select count(*)::int as open from ${subjects} s where s.status = 'active' and not exists (select 1 from ${learningProfiles} p where p.subject_id = s.id and p.student_id = ${actor.studentId} and p.placement_completed_at is not null)`);
     if (open === 0) await tx.update(students).set({ initialAssessmentStatus: "completed" }).where(eq(students.id, actor.studentId));

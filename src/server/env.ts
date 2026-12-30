@@ -38,6 +38,9 @@ const schema = z.object({
   /** Automated tests only: lets the Cloudflare address point at a local stand-in. The UI then shows a warning on every page. */
   HOSHYAR_TEST_MODE: bool,
   HOSHYAR_TEST_AI_URL: z.url().optional(),
+  /** Automated tests only: the official book site is played by a local HTTPS server on this port, with this certificate authority. */
+  HOSHYAR_TEST_BOOKSITE_PORT: z.coerce.number().int().positive().optional(),
+  HOSHYAR_TEST_BOOKSITE_CA: z.string().optional(),
 });
 export type Env = z.infer<typeof schema>;
 

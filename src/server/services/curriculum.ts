@@ -7,6 +7,7 @@ import { badRequest, conflict, notFound } from "../errors";
 import { deleteStoredFiles } from "../storage";
 import { formFile, saveUpload } from "./files";
 import { gradeSeven } from "./students";
+import { activeSource, questionTopics } from "./learning";
 
 const { subjects, curriculumChapters: chapters, curriculumTopics: topics, topicMedia, files, questions, topicMastery } = schema;
 
@@ -28,8 +29,8 @@ export async function updateSubject(user: CurrentUser, id: string, input: z.outp
   await audit({ actorId: user.id, action: input.status ? `subject.${input.status}` : "subject.updated", resourceType: "subject", resourceId: id, ip });
 }
 
-/** Everything a manager sees on the curriculum page */
-export async function outline() {
+/** Everything a manager sees on the curriculum page. "current" is what students are taught now; "all" adds earlier outlines, for the question bank. */
+export async function outline(scope: "current" | "all" = "current") {
   const grade = await gradeSeven();
   const [s, c, t, q, media] = await Promise.all([
     db.select().from(subjects).orderBy(asc(subjects.sequence)),
@@ -38,8 +39,12 @@ export async function outline() {
     db.select({ topicId: questions.topicId, n: count() }).from(questions).where(eq(questions.status, "active")).groupBy(questions.topicId),
     db.select({ id: topicMedia.id, topicId: topicMedia.topicId, fileId: topicMedia.fileId, caption: topicMedia.caption }).from(topicMedia),
   ]);
-  const n = new Map(q.map((x) => [x.topicId, x.n]));
-  return s.map((x) => ({ ...x, chapters: c.filter((y) => y.subjectId === x.id).map((y) => ({ ...y, topics: t.filter((z) => z.chapterId === y.id).map((z) => ({ ...z, questionCount: n.get(z.id) ?? 0, media: media.filter((m) => m.topicId === z.id) })) })) }));
+  const own = new Map(q.map((x) => [x.topicId, x.n])), active = new Map(await Promise.all(s.map(async (x) => [x.id, (await db.execute<{ id: string | null }>(sql`select ${activeSource(x.id, grade.id)} as id`)).rows[0].id] as const)));
+  const shown = c.filter((y) => scope === "all" || y.sourceId === active.get(y.subjectId));
+  // Questions of the earlier topics that a textbook section continues are used for it too.
+  const n = new Map(own), ids = new Set(shown.filter((y) => y.sourceId).map((y) => y.id));
+  if (ids.size) for (const [from, to] of await questionTopics(t.filter((z) => ids.has(z.chapterId)).map((z) => z.id))) if (from !== to) n.set(to, (n.get(to) ?? 0) + (own.get(from) ?? 0));
+  return s.map((x) => ({ ...x, chapters: shown.filter((y) => y.subjectId === x.id).sort((a, b) => Number(!!a.sourceId) - Number(!!b.sourceId) || a.chapterNumber - b.chapterNumber).map((y) => ({ ...y, topics: t.filter((z) => z.chapterId === y.id).map((z) => ({ ...z, questionCount: n.get(z.id) ?? 0, media: media.filter((m) => m.topicId === z.id) })) })) }));
 }
 export type Outline = Awaited<ReturnType<typeof outline>>;
 
@@ -52,12 +57,21 @@ export async function createChapter(user: CurrentUser, input: z.output<typeof ch
   await audit({ actorId: user.id, action: "chapter.created", resourceType: "chapter", resourceId: c.id, ip });
   return c;
 }
+/** Chapters and topics of a textbook change only through its review page, where they are compared with the book again. */
+async function assertByHand(chapterId: string | undefined) {
+  if (!chapterId) return;
+  const [c] = await db.select({ sourceId: chapters.sourceId }).from(chapters).where(eq(chapters.id, chapterId));
+  if (c?.sourceId) throw conflict("این فصل از کتاب رسمی آمده است. ساختار آن فقط در صفحه بررسی کتاب عوض می‌شود.", "book_outline");
+}
+const chapterOfTopic = async (id: string) => (await db.select({ c: topics.chapterId }).from(topics).where(eq(topics.id, id)))[0]?.c;
 export async function updateChapter(user: CurrentUser, id: string, input: z.output<typeof chapterPatchSchema>, ip: string) {
+  await assertByHand(id);
   const [c] = await db.update(chapters).set(input).where(eq(chapters.id, id)).returning({ id: chapters.id });
   if (!c) throw notFound("فصل");
   await audit({ actorId: user.id, action: "chapter.updated", resourceType: "chapter", resourceId: id, metadata: input, ip });
 }
 export async function deleteChapter(user: CurrentUser, id: string, ip: string) {
+  await assertByHand(id);
   const [{ n }] = await db.select({ n: count() }).from(topics).where(eq(topics.chapterId, id));
   if (n) throw conflict("این فصل مبحث دارد. اول مبحث‌ها را جابه‌جا یا حذف کنید.", "chapter_not_empty");
   const r = await db.delete(chapters).where(eq(chapters.id, id)).returning({ id: chapters.id });
@@ -68,17 +82,21 @@ export async function deleteChapter(user: CurrentUser, id: string, ip: string) {
 export const topicSchema = z.object({ chapterId: z.uuid(), title: z.string().trim().min(2, "عنوان مبحث را بنویسید.").max(160), description: z.string().trim().max(400).default(""), learningObjectives: z.array(z.string().trim().min(2).max(200)).max(12).default([]) });
 export const topicPatchSchema = z.object({ title: topicSchema.shape.title.optional(), description: z.string().trim().max(400).optional(), learningObjectives: z.array(z.string().trim().min(2).max(200)).max(12).optional(), status: z.enum(["active", "disabled"]).optional(), chapterId: z.uuid().optional() });
 export async function createTopic(user: CurrentUser, input: z.output<typeof topicSchema>, ip: string) {
+  await assertByHand(input.chapterId);
   const [{ n }] = await db.select({ n: max(topics.sequence) }).from(topics).where(eq(topics.chapterId, input.chapterId));
   const [t] = await db.insert(topics).values({ ...input, sequence: (n ?? 0) + 1, code: sql`'t-' || substr(gen_random_uuid()::text, 1, 8)` as never }).returning({ id: topics.id });
   await audit({ actorId: user.id, action: "topic.created", resourceType: "topic", resourceId: t.id, ip });
   return t;
 }
 export async function updateTopic(user: CurrentUser, id: string, input: z.output<typeof topicPatchSchema>, ip: string) {
+  // Goals and description may be written for a textbook section; its title, place and state follow the book.
+  if (input.title !== undefined || input.status !== undefined || input.chapterId !== undefined) { await assertByHand(await chapterOfTopic(id)); await assertByHand(input.chapterId); }
   const [t] = await db.update(topics).set(input).where(eq(topics.id, id)).returning({ id: topics.id });
   if (!t) throw notFound("مبحث");
   await audit({ actorId: user.id, action: "topic.updated", resourceType: "topic", resourceId: id, metadata: { fields: Object.keys(input) }, ip });
 }
 export async function deleteTopic(user: CurrentUser, id: string, ip: string) {
+  await assertByHand(await chapterOfTopic(id));
   const [[q], [m]] = await Promise.all([db.select({ n: count() }).from(questions).where(eq(questions.topicId, id)), db.select({ n: count() }).from(topicMastery).where(eq(topicMastery.topicId, id))]);
   if (q.n || m.n) throw conflict("این مبحث سؤال یا سابقه یادگیری دارد. به‌جای حذف آن را غیرفعال کنید.", "topic_in_use");
   const r = await db.delete(topics).where(eq(topics.id, id)).returning({ id: topics.id });
@@ -87,6 +105,7 @@ export async function deleteTopic(user: CurrentUser, id: string, ip: string) {
 }
 /** Teaching order inside a chapter */
 export async function orderTopics(user: CurrentUser, chapterId: string, ids: string[], ip: string) {
+  await assertByHand(chapterId);
   await db.transaction(async (tx) => {
     const own = await tx.select({ id: topics.id }).from(topics).where(eq(topics.chapterId, chapterId)).for("update");
     if (own.length !== ids.length || !own.every((o) => ids.includes(o.id))) throw badRequest("فهرست مبحث‌ها کامل نیست. صفحه را دوباره باز کنید.");

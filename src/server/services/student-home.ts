@@ -64,11 +64,11 @@ export async function studentSelf(l: Learner) {
 /** The syllabus with this student's own state on every topic */
 export async function subjectMap(studentId: string, gradeId: string, subjectId: string) {
   const list = await syllabus(subjectId, gradeId), m = await masteryMap(studentId, list.map((t) => t.id));
-  const chapters: { id: string; number: number; title: string; topics: { id: string; title: string; description: string; status: ReturnType<typeof masteryStatus>; mastery: number }[] }[] = [];
+  const chapters: { id: string; number: number; title: string; fromBook?: boolean; topics: { id: string; title: string; description: string; pageStart?: number | null; pageEnd?: number | null; status: ReturnType<typeof masteryStatus>; mastery: number }[] }[] = [];
   for (const t of list) {
     let c = chapters.find((x) => x.id === t.chapterId);
-    if (!c) chapters.push((c = { id: t.chapterId, number: t.chapterNumber, title: t.chapterTitle, topics: [] }));
-    c.topics.push({ id: t.id, title: t.title, description: t.description, status: masteryStatus(m.get(t.id)), mastery: Math.round(m.get(t.id)?.masteryScore ?? 0) });
+    if (!c) chapters.push((c = { id: t.chapterId, number: t.chapterNumber, title: t.chapterTitle, fromBook: !!t.sourceId, topics: [] }));
+    c.topics.push({ id: t.id, title: t.title, description: t.description, pageStart: t.pageStart, pageEnd: t.pageEnd, status: masteryStatus(m.get(t.id)), mastery: Math.round(m.get(t.id)?.masteryScore ?? 0) });
   }
   return chapters;
 }
@@ -87,7 +87,7 @@ export async function conversationView(studentId: string, id: string) {
   const [exercises, media] = await Promise.all([Promise.all(exerciseIds.map((x) => getAttempt({ studentId }, x).catch(() => null))), mediaByIds(mediaIds)]);
   return {
     id: c.id, title: c.title, mode: c.mode, topicId: c.topicId, busy: !!c.busyUntil && c.busyUntil > new Date(),
-    messages: rows.map((m) => ({ id: m.id, role: m.role, content: m.content, metadata: { sources: m.metadata.sources, partial: m.metadata.partial, safety: m.metadata.safety, kind: m.metadata.kind }, createdAt: m.createdAt.toISOString(), attachments: attached.filter((a) => a.messageId === m.id).map(({ id, name, mime }) => ({ id, name, mime })) })),
+    messages: rows.map((m) => ({ id: m.id, role: m.role, content: m.content, metadata: { sources: m.metadata.sources, partial: m.metadata.partial, safety: m.metadata.safety, kind: m.metadata.kind, grounding: m.metadata.grounding }, createdAt: m.createdAt.toISOString(), attachments: attached.filter((a) => a.messageId === m.id).map(({ id, name, mime }) => ({ id, name, mime })) })),
     exercises: exercises.filter((x) => x !== null), media,
   };
 }

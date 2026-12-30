@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, schema } from "../db";
 import { audit } from "../audit";
@@ -10,6 +10,7 @@ import { retrieve } from "../ai/retrieval";
 import { gradeWithEngine } from "@/domain/grading";
 import { describeExpected, questionInputSchema, QUESTION_TYPES, type QuestionInput } from "@/domain/questions";
 import { gradeByHand } from "./assessments";
+import { questionTopics } from "./learning";
 import { visibleClasses, visibleStudents, assertClass } from "./scope";
 
 const { questions: q, curriculumTopics: topics, curriculumChapters: chapters, subjects, assignments, classes, assessments, assessmentAttempts: attempts, assessmentAnswers: answers, assessmentQuestions: aq, students, users } = schema;
@@ -65,7 +66,7 @@ export async function draftWithAi(user: CurrentUser, input: { topicId: string; c
   if (!ref) throw new AgentUnavailable("disabled");
   const agent = await loadAgent(ref.id, { allowDisabled: true });
   const [s] = await db.select({ lang: subjects.contentLang }).from(subjects).where(eq(subjects.id, t.subjectId));
-  const passages = await retrieve({ subjectId: t.subjectId, gradeId: t.gradeId, query: t.title, topicId: input.topicId, chapterId: t.chapterId, agentId: agent.id, useAllSources: true });
+  const { passages } = await retrieve({ subjectId: t.subjectId, gradeId: t.gradeId, query: t.title, topicId: input.topicId, chapterId: t.chapterId, agentId: agent.id, useAllSources: true });
   const r = await draftQuestions({ agent, subjectId: t.subjectId }, { topic: t.title, objectives: t.objectives, count: input.count, difficulty: input.difficulty, answerLang: s.lang as "fa", passages: passages.slice(0, 3).map((p) => p.content) });
   if (r.questions.length) await db.insert(q).values(r.questions.map((x) => ({ ...x, rubric: x.rubric ?? null, topicId: input.topicId, subjectId: t.subjectId, origin: "ai" as const, status: "draft" as const, createdBy: user.id })));
   await audit({ actorId: user.id, action: "question.ai_drafted", resourceType: "topic", resourceId: input.topicId, metadata: { saved: r.questions.length, rejected: r.rejected }, ip });
@@ -81,7 +82,9 @@ export async function createAssignment(user: CurrentUser, input: z.output<typeof
   await assertClass(user, input.classId);
   const scope = input.topicId ? await subjectOfTopic(input.topicId) : null;
   if (scope && scope.subjectId !== input.subjectId) throw badRequest("این مبحث مال درس دیگری است.");
-  const [{ n }] = await db.select({ n: count() }).from(q).innerJoin(topics, eq(topics.id, q.topicId)).where(and(eq(q.status, "active"), eq(q.subjectId, input.subjectId), input.topicId ? eq(q.topicId, input.topicId) : undefined, input.kind === "chapter" ? eq(topics.chapterId, input.chapterId!) : undefined));
+  const named = input.topicId ? [input.topicId] : input.kind === "chapter" ? (await db.select({ id: topics.id }).from(topics).where(and(eq(topics.chapterId, input.chapterId!), eq(topics.status, "active")))).map((t) => t.id) : null;
+  const scopeIds = named && [...(await questionTopics(named)).keys()];
+  const [{ n }] = await db.select({ n: count() }).from(q).innerJoin(topics, eq(topics.id, q.topicId)).where(and(eq(q.status, "active"), eq(q.subjectId, input.subjectId), scopeIds ? inArray(q.topicId, scopeIds.length ? scopeIds : ["00000000-0000-0000-0000-000000000000"]) : undefined));
   if (!n) throw badRequest("برای این بخش سؤال فعالی در بانک نیست.", "no_questions");
   const [a] = await db.insert(assignments).values({ ...input, dueAt: input.dueAt ? new Date(input.dueAt) : null, createdBy: user.id }).returning({ id: assignments.id });
   await audit({ actorId: user.id, action: "assignment.created", resourceType: "assignment", resourceId: a.id, ip });

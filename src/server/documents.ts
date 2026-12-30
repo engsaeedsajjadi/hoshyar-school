@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { AppError } from "./errors";
+import { cleanBookText, type Line } from "@/domain/book-text";
+import { linesText, pageLines, type Piece } from "@/domain/page-layout";
 
-export type PageText = { page: number; text: string };
-const clean = (s: string) => s.replace(/\u0000/g, "").replace(/[ \t]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+export type PageText = { page: number; text: string; /** lines with the height of their letters, for finding printed headings */ lines?: Line[] };
+const clean = cleanBookText;
 
 /** Text of a PDF page by page, in pure JavaScript, so it also runs on serverless hosts. */
 export async function extractPdfText(body: Buffer, maxPages = 600): Promise<PageText[]> {
@@ -13,8 +15,8 @@ export async function extractPdfText(body: Buffer, maxPages = 600): Promise<Page
   const out: PageText[] = [];
   for (let n = 1; n <= Math.min(pdf.numPages, maxPages); n++) {
     const page = await pdf.getPage(n);
-    const items = (await page.getTextContent()).items as { str?: string; hasEOL?: boolean }[];
-    out.push({ page: n, text: clean(items.map((i) => (i.str ?? "") + (i.hasEOL ? "\n" : "")).join("")) });
+    const items = (await page.getTextContent()).items.filter((i): i is Extract<typeof i, { str: string }> => "str" in i), lines = pageLines(items as Piece[], page.view[3] - page.view[1]);
+    out.push({ page: n, text: clean(linesText(lines)), lines });
     page.cleanup();
   }
   return out;
@@ -54,13 +56,32 @@ let tesseract: Promise<boolean> | undefined;
 const run = promisify(execFile);
 /** Local OCR exists in the Docker image. Serverless hosts do not have it; there the page is read by the model or typed. */
 export const hasTesseract = () => (tesseract ??= run("tesseract", ["--list-langs"]).then((r) => /fas/.test(r.stdout + r.stderr), () => false));
-export async function ocr(image: Buffer, lang: "fas" | "ara" | "eng"): Promise<string> {
+/** Text of a picture and how sure the reader is, 0 to 100, weighted by word length. */
+export async function ocrPage(image: Buffer, lang: "fas" | "ara" | "eng"): Promise<{ text: string; confidence: number }> {
   const { writeFile, mkdtemp, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const dir = await mkdtemp(`${tmpdir()}/ocr-`);
   try {
     await writeFile(`${dir}/p.jpg`, image);
-    const { stdout } = await run("tesseract", [`${dir}/p.jpg`, "-", "-l", lang === "fas" ? "fas+eng" : `${lang}+fas`], { timeout: 120_000, maxBuffer: 10_000_000 });
-    return clean(stdout);
+    const { stdout } = await run("tesseract", [`${dir}/p.jpg`, "-", "-l", lang === "fas" ? "fas+eng" : `${lang}+fas`, "tsv"], { timeout: 120_000, maxBuffer: 20_000_000 });
+    return readTsv(stdout);
   } finally { await rm(dir, { recursive: true, force: true }); }
+}
+export const ocr = async (image: Buffer, lang: "fas" | "ara" | "eng") => (await ocrPage(image, lang)).text;
+/** level, page, block, paragraph, line, word, left, top, width, height, confidence, text */
+export function readTsv(tsv: string): { text: string; confidence: number } {
+  let text = "", last = "", sum = 0, weight = 0;
+  for (const row of tsv.split(/\r?\n/).slice(1)) {
+    const c = row.split("\t"), word = c.slice(11).join("\t").trim(), conf = Number(c[10]);
+    if (c[0] !== "5" || !word) continue;
+    const line = c.slice(1, 5).join("."), para = c.slice(1, 4).join(".");
+    text += !last ? "" : line === last ? " " : last.startsWith(`${para}.`) ? "\n" : "\n\n";
+    text += word; last = line;
+    if (conf >= 0) { sum += conf * word.length; weight += word.length; }
+  }
+  return { text: clean(text), confidence: weight ? Math.round((sum / weight) * 10) / 10 : 0 };
+}
+export async function pdfPageCount(body: Buffer): Promise<number> {
+  const { getDocumentProxy } = await import("unpdf");
+  return (await openPdf(getDocumentProxy, body)).numPages;
 }

@@ -1,6 +1,6 @@
 {
   "name": "hoshyar-school",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "آموزیار هوشمند — مدرسه مجازی پایه هفتم با معلم‌های هوش مصنوعی",
   "engines": {
@@ -15,6 +15,7 @@
     "db:migrate": "tsx scripts/migrate.ts",
     "db:seed": "tsx scripts/seed.ts",
     "admin:create": "tsx scripts/create-admin.ts",
+    "books:work": "tsx scripts/books-worker.ts",
     "retention": "tsx scripts/retention.ts",
     "ai:check": "tsx scripts/ai-check.ts",
     "test": "vitest run --project unit --project component",

@@ -1,24 +1,21 @@
-import { timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { sha256 } from "@/server/crypto";
-import { env } from "@/server/env";
-import { AppError } from "@/server/errors";
+import { assertCron } from "@/server/cron";
 import { errorResponse } from "@/server/http";
 import { runRetention } from "@/server/services/maintenance";
 import { embedMissing, resumeProcessing } from "@/server/services/sources";
+import { runJobs, scheduleChecks } from "@/server/textbooks/jobs";
 
 export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
-/** Daily housekeeping on serverless hosts. Vercel sends CRON_SECRET as a bearer token by itself. */
+/** Daily housekeeping on serverless hosts. */
 export async function GET(req: NextRequest) {
   try {
-    const secret = env().CRON_SECRET, given = req.headers.get("authorization") ?? "";
-    const a = Buffer.from(sha256(given)), b = Buffer.from(sha256(`Bearer ${secret}`));
-    if (!secret || !timingSafeEqual(a, b)) throw new AppError(401, "unauthenticated", "دسترسی ندارید.");
+    assertCron(req);
     const retention = await runRetention();
     const processed = await resumeProcessing();
     const embedded = await embedMissing(5).catch(() => 0);
-    return NextResponse.json({ retention, processed, embedded });
+    const scheduled = await scheduleChecks(), books = await runJobs({ budgetMs: 150_000 });
+    return NextResponse.json({ retention, processed, embedded, scheduled, books });
   } catch (e) { return errorResponse(e, req); }
 }
