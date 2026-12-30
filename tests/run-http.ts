@@ -12,6 +12,8 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Client } from "pg";
+import { startBookSite } from "./support/book-site";
+import { testAuthority } from "./support/certs";
 import { startMock } from "./support/mock-cloudflare";
 
 const admin = process.env.TEST_DATABASE_URL;
@@ -39,6 +41,9 @@ async function group(name: string, i: number) {
     ...inherited, NODE_ENV: "production", DATABASE_URL: url.href, APP_URL: `http://localhost:${port}`, APP_ENCRYPTION_KEY: randomBytes(32).toString("hex"), STORAGE_DIR: await mkdtemp(path.join(tmpdir(), "hs-test-")), CRON_SECRET: randomBytes(16).toString("hex"),
     HOSHYAR_TEST_MODE: "true", HOSHYAR_TEST_AI_URL: `http://127.0.0.1:${mockPort}`, AI_RETRY_BASE_MS: "20", AI_REQUEST_TIMEOUT_MS: "15000", AI_MAX_CONCURRENCY: "3", AI_QUEUE_TIMEOUT_MS: "20000", DB_POOL_MAX: "8", TEST_BOSS_USER: "boss", TEST_BOSS_PASSWORD: "Test-Only-Boss-Phrase-91",
   };
+  // Only this group talks to the stand-in for the official book site; the others would fail if they tried to reach it.
+  const authority = name === "books" ? testAuthority() : null, site = authority ? await startBookSite(authority.issue(["chap.sch.ir", "www.chap.sch.ir", "files.booksite.example"])) : null;
+  if (site) Object.assign(env, { HOSHYAR_TEST_BOOKSITE_PORT: String(site.port), HOSHYAR_TEST_BOOKSITE_CA: authority!.caFile });
   let app: ChildProcess | undefined, log = "";
   const mock = await startMock(mockPort);
   try {
@@ -53,6 +58,7 @@ async function group(name: string, i: number) {
   } finally {
     if (app && app.exitCode === null) { app.kill("SIGTERM"); await new Promise((r) => { app!.on("exit", r); setTimeout(() => { app!.kill("SIGKILL"); r(null); }, 4000); }); }
     await mock.close();
+    await site?.close();
     await sql(`drop database if exists ${dbName} with (force)`);
   }
 }

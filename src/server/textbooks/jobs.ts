@@ -128,9 +128,16 @@ async function step(job: Job, deadline: number, beat: Beat): Promise<Next> {
 
 // ---------- runner ----------
 async function claim(me: string, only?: string): Promise<Job | null> {
-  const { rows } = await db.execute<{ id: string; stale: boolean; holder: string | null }>(sql`
-    with due as (select id, locked_by, lease_until < now() as stale from ${jobs} where status in ('pending','discovering','downloading','validating','extracting','indexing') and next_run_at <= now() and (lease_until is null or lease_until < now()) ${only ? sql`and id = ${only}` : sql``} order by next_run_at, created_at limit 1 for update skip locked)
-    update ${jobs} j set locked_by = ${me}, lease_until = now() + ${sql.raw(`interval '${LEASE}'`)}, heartbeat_at = now(), attempts = j.attempts + case when due.stale then 1 else 0 end from due where j.id = due.id returning j.id, coalesce(due.stale, false) as stale, due.locked_by as holder`);
+  const looking = sql`j0.kind = 'sync' and j0.download_url is null and j0.status in ('pending','discovering')`;
+  const { rows } = await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(7140704)`);
+    // While one job reads the catalog, the others of that grade and year wait and then use what it found.
+    return tx.execute<{ id: string; stale: boolean; holder: string | null }>(sql`
+      with due as (select j0.id, j0.locked_by, j0.lease_until < now() as stale from ${jobs} j0 where j0.status in ('pending','discovering','downloading','validating','extracting','indexing') and j0.next_run_at <= now() and (j0.lease_until is null or j0.lease_until < now()) ${only ? sql`and j0.id = ${only}` : sql``}
+        and not (${looking} and exists (select 1 from ${jobs} o where o.id <> j0.id and o.grade_id = j0.grade_id and o.academic_year = j0.academic_year and o.kind = 'sync' and o.download_url is null and o.status in ('pending','discovering') and o.lease_until > now()))
+        order by j0.next_run_at, j0.created_at limit 1 for update skip locked)
+      update ${jobs} j set locked_by = ${me}, lease_until = now() + ${sql.raw(`interval '${LEASE}'`)}, heartbeat_at = now(), attempts = j.attempts + case when due.stale then 1 else 0 end from due where j.id = due.id returning j.id, coalesce(due.stale, false) as stale, due.locked_by as holder`);
+  });
   if (!rows.length) return null;
   const [job] = await db.select().from(jobs).where(eq(jobs.id, rows[0].id));
   if (rows[0].stale) await log(job, "warn", "recovered", "اجرای قبلی نیمه‌کاره مانده بود؛ کار از همان مرحله ادامه پیدا کرد.");

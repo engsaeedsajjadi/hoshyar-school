@@ -99,7 +99,7 @@ export async function takePlacement(c: Client, subject: string, right: number) {
   }
   throw new Error("placement did not end");
 }
-export async function until<T>(f: () => Promise<T | null | undefined | false>, ms = 15_000): Promise<T> {
+export async function until<T>(f: () => Promise<T | null | undefined | false>, ms = 15_000, every = 100): Promise<T> {
   const end = Date.now() + ms;
-  for (;;) { const v = await f(); if (v) return v; if (Date.now() > end) throw new Error("condition was not reached in time"); await new Promise((r) => setTimeout(r, 100)); }
+  for (;;) { const v = await f(); if (v) return v; if (Date.now() > end) throw new Error("condition was not reached in time"); await new Promise((r) => setTimeout(r, every)); }
 }

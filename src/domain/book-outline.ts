@@ -163,7 +163,8 @@ export function settleOutline(chapters: OutlineChapter[], pages: BookPage[]): Ou
   const at = new Map(pages.map((p) => [p.page, p.text])), lastPage = Math.max(0, ...pages.map((p) => p.page)), list = [...chapters].sort((a, b) => a.number - b.number);
   return list.map((c, i) => {
     const pageEnd = Math.max(c.pageStart, Math.min(c.pageEnd, (list[i + 1]?.pageStart ?? lastPage + 1) - 1)), head = at.get(c.pageStart) ?? "";
-    return { ...c, pageEnd, confirmed: titleOnPage(c.title, head) || (!!head && detectChapter(head) === c.number), sections: c.sections.map((s, j) => ({ ...s, pageEnd: Math.max(s.pageStart, (c.sections[j + 1]?.pageStart ?? pageEnd + 1) - 1), confirmed: titleOnPage(s.title, at.get(s.pageStart) ?? "") })) };
+    return { ...c, pageEnd, // The number alone is enough for a title read from the book, not for one that a person typed.
+      confirmed: titleOnPage(c.title, head) || (c.origin !== "manual" && !!head && detectChapter(head) === c.number), sections: c.sections.map((s, j) => ({ ...s, pageEnd: Math.max(s.pageStart, (c.sections[j + 1]?.pageStart ?? pageEnd + 1) - 1), confirmed: titleOnPage(s.title, at.get(s.pageStart) ?? "") })) };
   });
 }
 export function outlineIssues(chapters: OutlineChapter[], pages: { page: number; text?: string }[], contents = ""): BookIssue[] {

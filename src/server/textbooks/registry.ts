@@ -53,7 +53,7 @@ export async function registerVersion(b: NewBook): Promise<{ id: string; version
       const version = (v ?? 0) + 1, uploaded = b.publicationStatus === "uploaded";
       const [f] = await tx.insert(files).values({ ownerId: b.ownerId, purpose: "curriculum_source", storageKey, originalName: b.originalName.replace(/[\u0000-\u001f\\/]/g, "_").slice(-150) || "book.pdf", mimeType: "application/pdf", sizeBytes: b.body.length, sha256: checksum }).returning({ id: files.id });
       const [s] = await tx.insert(sources).values({
-        subjectId: b.subjectId, gradeId: b.gradeId, fileId: f.id, title: b.title, officialTitle: b.title, sourceType: "official_book", uploadedBy: b.ownerId, academicYear: b.academicYear, sourceVersion: version, checksumSha256: checksum, bookCode: b.bookCode ?? null, publisher: b.publisher || null, edition: b.edition || null,
+        subjectId: b.subjectId, gradeId: b.gradeId, fileId: f.id, title: b.title, officialTitle: b.title, sourceType: "official_book", uploadedBy: b.ownerId, academicYear: b.academicYear, sourceVersion: version, checksumSha256: checksum, bookCode: b.bookCode || null, publisher: b.publisher || null, edition: b.edition || null,
         officialSourceUrl: b.officialSourceUrl ?? null, actualDownloadUrl: b.actualDownloadUrl ?? null, downloadedAt: uploaded ? null : now, lastCheckedAt: uploaded ? null : now, publicationStatus: b.publicationStatus, httpEtag: b.etag ?? null, httpLastModified: b.lastModified ?? null, syncStatus: "validating",
         pageMetadata: { bookTitle: b.title, publisher: b.publisher ?? "", edition: b.edition ?? "", pageOffset: b.pageOffset ?? 0, offsetBasis: b.offsetBasis ?? "assumed" },
       }).returning({ id: sources.id });

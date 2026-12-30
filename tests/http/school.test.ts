@@ -133,16 +133,15 @@ describe("curriculum", () => {
     expect((await mock.requests()).requests[0].system).not.toContain("مرداب نقره‌ای");
     expect((await admin.call("DELETE", `/admin/curriculum/sources/${r.body.id}`)).status).toBe(200);
   });
-  it("PDF: text page by page, chapters recognised", async () => {
-    const s = subject("english"), r = await upload(admin, pdf(["Lesson 1\nHello, my name is Test Person.\nThis is page one.", "More text on the second page of lesson one.", "Lesson 2\nMy classmates and I are friends in this test."]), { subjectId: s.id, title: "کتاب آزمایشی", sourceType: "official_book", publisher: "ناشر آزمایشی", edition: "1405" });
+  it("PDF: text page by page, and the page can be seen", async () => {
+    const s = subject("english"), file = pdf(["Lesson 1\nHello, my name is Test Person.\nThis is page one.", "More text on the second page of lesson one.", "Lesson 2\nMy classmates and I are friends in this test."]), r = await upload(admin, file, { subjectId: s.id, title: "جزوه آزمایشی انگلیسی", sourceType: "handout" });
     const d = await ready(r.body.id), ch = (n: number) => s.chapters.find((c) => c.chapterNumber === n)!.id;
     expect(d.pages.map((p: { chapterId: string }) => p.chapterId)).toEqual([ch(1), ch(1), ch(2)]);
     expect(d.pages[2].text).toContain("classmates");
     const img = await admin.raw("GET", `/api/admin/curriculum/sources/${r.body.id}/pages/${d.pages[0].id}/image`);
     expect(img.headers.get("content-type")).toBe("image/jpeg");
     expect((await img.arrayBuffer()).byteLength).toBeGreaterThan(2000);
-    const again = await upload(admin, pdf(["Lesson 1\nHello, my name is Test Person.\nThis is page one.", "More text on the second page of lesson one.", "Lesson 2\nMy classmates and I are friends in this test."]), { subjectId: s.id, title: "همان کتاب", sourceType: "official_book" });
-    expect(again.body.error.code).toBe("duplicate_file");
+    expect((await upload(admin, file, { subjectId: s.id, title: "همان جزوه", sourceType: "handout" })).body.error.code).toBe("duplicate_file");
   });
   it("DOCX is read", async () => {
     const r = await upload(admin, docx(["Lesson 3", "Ages and numbers for the word file test."]), { subjectId: subject("english").id, title: "فایل ورد", sourceType: "supplementary" }, "a.docx");
