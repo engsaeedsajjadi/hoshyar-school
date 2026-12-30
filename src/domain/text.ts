@@ -57,7 +57,7 @@ export function levenshtein(a: string, b: string): number {
 }
 
 const STOPWORDS = new Set(
-  "از به با در و که را این آن است هست بود چه چی چیست یک برای تا هم من تو او ما شما آنها ها های می شود کنید کن لطفا بده بگو یعنی the a an is are of to in and what whats how do does did you i my me it its your his her he she we they this that am be im lets".split(" "),
+  "از به با در و که را این آن است هست بود چه چی چیست یک برای تا هم من تو او ما شما آنها ها های می شود کنید کن لطفا بده بگو یعنی چطور چگونه چرا آیا چند کجا کنم کنیم کرد کرده شده شوند باید داریم دارد هستند بله نه آره خب باشه ادامه بعدی متوجه نشدم معنی معنای توضیح بنویسم بنویس بنویسید بخوان درباره the a an is are of to in and what whats how do does did you i my me it its your his her he she we they this that am be im lets".split(" "),
 );
 
 export function searchTerms(query: string, max = 12): string[] {

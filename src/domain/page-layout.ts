@@ -242,7 +242,7 @@ function joinCells(cells: Cell[], rtl: boolean): string {
   }
   return out;
 }
-const neat = (s: string) => once(cleanBookText(toLatinDigits(s).replace(/[\uE000-\uF8FF]/g, "").replace(/(?<![\p{L}\p{M}])\u200c+|\u200c+(?!\p{L})/gu, "").replace(/ٵ/g, "أ").replace(/(?<=[\d)}]) ?\* ?(?=[\d(])/g, "×").replace(/_{4,}/g, "____").replace(/(ـ+)([\u064B-\u065F\u0670]+)/g, "$2$1").replace(/(?<=^|\s)[Üü](?=\s)/g, "–").replace(/\([Üü]\)/g, "(✓)")).replace(/ +([.،؛:؟!»)])/g, "$1").replace(/([«(]) +/g, "$1"));
+const neat = (s: string) => once(cleanBookText(toLatinDigits(s).replace(/[\uE000-\uF8FF]/g, "").replace(/(?<![\p{L}\p{M}])\u200c+|\u200c+(?!\p{L})/gu, "").replace(/ٵ/g, "أ").replace(/(?<=[\da-z)}_]) ?\* ?(?=[\da-z(_\\])/gi, "×").replace(/_{4,}/g, "____").replace(/(ـ+)([\u064B-\u065F\u0670]+)/g, "$2$1").replace(/(?<=^|\s)[Üü](?=\s)/g, "–").replace(/\([Üü]\)/g, "(✓)")).replace(/ +([.،؛:؟!»)])/g, "$1").replace(/([«(]) +/g, "$1"));
 
 /** Lines of a Persian or Arabic page from its printed shapes, from top to bottom; formulas are written as LaTeX. */
 export function glyphLines(input: Glyph[], rules: Rule[], hooks: Hook[], pageHeight: number): Line[] {

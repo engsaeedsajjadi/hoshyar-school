@@ -96,7 +96,7 @@ export async function* teach(learner: Learner, input: ChatInput, signal: AbortSi
     // 6–7. Memory of this student and this subject; approved sources of this subject
     const [learning, found, media] = await Promise.all([
       learningContext(learner.studentId, input.subject.id, learner.gradeId, topic),
-      retrieve({ subjectId: input.subject.id, gradeId: learner.gradeId, query: `${topic?.title ?? ""} ${safeText}`, topicId: topic?.id ?? null, chapterId: topic?.chapterId ?? null, agentId: agent.id, useAllSources: agent.config.useAllSources, support: ["practice", "exam", "exam_prep", "from_zero"].includes(input.mode) }),
+      retrieve({ subjectId: input.subject.id, gradeId: learner.gradeId, query: safeText, context: topic?.title, topicId: topic?.id ?? null, chapterId: topic?.chapterId ?? null, agentId: agent.id, useAllSources: agent.config.useAllSources, support: ["practice", "exam", "exam_prep", "from_zero"].includes(input.mode) }),
       topic && agent.can("media") ? db.select({ id: topicMedia.id, caption: topicMedia.caption }).from(topicMedia).where(eq(topicMedia.topicId, topic.id)).limit(5) : [],
     ]);
     const { turns, pages } = await history(learner, conversation.id, mine.id, found.book?.sourceId ?? null);
