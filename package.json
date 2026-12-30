@@ -15,6 +15,7 @@
     "db:migrate": "tsx scripts/migrate.ts",
     "db:seed": "tsx scripts/seed.ts",
     "admin:create": "tsx scripts/create-admin.ts",
+    "books:check": "tsx scripts/book-check.ts",
     "books:work": "tsx scripts/books-worker.ts",
     "retention": "tsx scripts/retention.ts",
     "ai:check": "tsx scripts/ai-check.ts",

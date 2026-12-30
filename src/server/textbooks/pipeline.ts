@@ -11,7 +11,7 @@ import { sniff } from "../services/files";
 import { getSettings } from "../services/settings";
 import { buildOutline, identityIssues, outlineIssues, readToc, settleOutline, suggestLinks, type BookIssue, type BookPage } from "@/domain/book-outline";
 import { cleanBookText, detectPageOffset, textQuality, type BookLang } from "@/domain/book-text";
-import { editionIn } from "@/domain/book-identity";
+import { printingOf } from "@/domain/book-identity";
 import { contentsText, earlierTopics, refreshIssues, schoolSubject, setOffset } from "./registry";
 
 const { curriculumSources: sources, sourcePages: pages, files, subjects, grades, textbookOutlines: outlines, aiAgentUsage: usage } = schema;
@@ -118,7 +118,7 @@ export async function indexBook(id: string) {
   const list: BookPage[] = rows.map((r) => ({ page: r.pdfPage! + offset, pdfPage: r.pdfPage!, text: r.text, lines: r.extraction === "text" ? layout.get(r.pdfPage!) : undefined }));
   const last = Math.max(...list.map((p) => p.page)), toc = readToc(list, last), who = identityIssues(list, { academicYear: b.s.academicYear!, grade: b.grade, subject: schoolSubject(b.subject) });
   issues.push(...who.issues);
-  const { code, title: printed } = who.evidence, edition = editionIn(list.slice(0, 6).map((p) => p.text.split("\n").filter((l) => /نوبت چاپ|سال انتشار|^چاپ\s/.test(l)).join("\n")).join("\n"));
+  const { code, title: printed } = who.evidence, edition = printingOf(list.slice(0, 6).map((p) => p.text).join("\n"));
   if (code && b.s.bookCode && b.s.bookCode !== code) issues.push({ level: "warn", code: "code_differs", message: `کد نوشته‌شده در شناسنامه کتاب ${code} است، نه ${b.s.bookCode}.` });
   if (rows.length < 30) issues.push({ level: "warn", code: "few_pages", message: `این فایل فقط ${rows.length} صفحه دارد. مطمئن شوید همه کتاب است.` });
   const [other] = await db.select({ year: sources.academicYear }).from(sources).where(and(eq(sources.subjectId, b.s.subjectId), eq(sources.checksumSha256, b.s.checksumSha256!), sql`${sources.academicYear} <> ${b.s.academicYear}`)).limit(1);

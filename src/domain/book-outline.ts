@@ -265,6 +265,8 @@ export function suggestLinks(chapters: OutlineChapter[], earlier: EarlierTopic[]
       if (v >= 0.65 && v > (best.get(t.id)?.v ?? 0)) best.set(t.id, { c: ci, s: si, v });
     }
   }));
+  // The same chapter with parts named differently: what was learned there belongs at least to the beginning of that chapter.
+  for (const t of earlier) { if (best.has(t.id)) continue; const ci = chapters.findIndex((c) => words(c.title).size > 0 && words(t.chapterTitle).size > 0 && Math.min(overlap(words(c.title), words(t.chapterTitle)), overlap(words(t.chapterTitle.replace(/^.*?:/, "")), words(c.title))) >= 0.8); if (ci !== -1 && t.chapterNumber === chapters[ci].number) best.set(t.id, { c: ci, s: 0, v: 0 }); }
   return chapters.map((c, ci) => ({ ...c, sections: c.sections.map((s, si) => ({ ...s, previousTopicIds: s.previousTopicIds.length ? s.previousTopicIds : [...best].filter(([, b]) => b.c === ci && b.s === si).map(([id]) => id) })) }));
 }
 export type EditionDiff = { kind: "added" | "removed" | "renamed" | "moved"; number: number; before: string | null; after: string | null }[];

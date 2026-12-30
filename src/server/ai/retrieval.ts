@@ -54,13 +54,22 @@ export async function retrieve(input: RetrieveInput): Promise<Found> {
   const rows = async (where: SQL, order: SQL, n: number) => (await db.execute<Row>(sql`select ${cols} from ${from} where ${where} order by ${order} limit ${n}`)).rows;
 
   // Terms contain letters and digits only (searchTerms strips punctuation), so they are safe inside a tsquery.
-  const q = terms.map((t) => `${t.replace(/[^\p{L}\p{N}]/gu, "")}:*`).filter((t) => t.length > 2).join(" | ");
+  const prefixes = terms.map((t) => `${t.replace(/[^\p{L}\p{N}]/gu, "")}:*`).filter((t) => t.length > 2), q = prefixes.join(" | ");
   const embedding = await embeddingModel();
   let vector: string | null = null;
   if (embedding && !input.lesson) try { vector = vectorLiteral((await embedTexts(embedding.provider, embedding.model, [input.query.slice(0, 1500)]))[0]); } catch (e) { console.warn("[rag] semantic search skipped:", (e as Error).message); }
   const search = async (scope: SQL): Promise<Row[]> => {
     const lists: Row[][] = [];
-    if (q) lists.push(await rows(sql`${scope} and c.tsv @@ to_tsquery('simple', ${q})`, sql`ts_rank_cd(c.tsv, to_tsquery('simple', ${q})) + ${near} desc, c.id`, 12));
+    if (q) {
+      // A rare word says more than a common one («zoo» against «is»), and a passage that has most of the words beats one that
+      // repeats a single word. Being near the student's section decides only between passages that are about as good.
+      const has = sql.join(prefixes.map((p) => sql`(c.tsv @@ to_tsquery('simple', ${p}))::int`), sql`, `);
+      const { rows: found } = await db.execute<{ id: string; near: number; m: number[]; rank: number }>(sql`select c.id, ${near}::float8 as near, array[${has}] as m, ts_rank_cd(c.tsv, to_tsquery('simple', ${q}))::float8 as rank from ${from} where ${scope} and c.tsv @@ to_tsquery('simple', ${q}) order by c.chunk_index limit 1500`);
+      const weight = prefixes.map((_, i) => { const df = found.filter((f) => f.m[i]).length; return df ? Math.log(1 + found.length / df) : 0; }), all = weight.reduce((a, b) => a + b, 0) || 1;
+      const value = (f: (typeof found)[number]) => f.m.reduce((a, on, i) => a + (on ? weight[i] : 0), 0) / all + f.near * 0.3 + Math.min(1, f.rank) * 0.05;
+      const best = found.map((f) => ({ id: f.id, v: value(f) })).sort((a, b) => b.v - a.v || a.id.localeCompare(b.id)).slice(0, 12);
+      if (best.length) { const got = new Map((await rows(sql`c.id in (${sql.join(best.map((b) => sql`${b.id}::uuid`), sql`, `)})`, sql`c.id`, 12)).map((r) => [r.id, r])); lists.push(best.flatMap((b) => got.get(b.id) ?? [])); }
+    }
     if (vector) lists.push(await rows(sql`${scope} and c.embedding_model = ${embedding!.model} and c.embedding is not null`, sql`(c.embedding <=> ${vector}::vector) - ${near} * 0.1`, 12));
     // Nothing matched the words: fall back to the opening passages of the topic being taught.
     if (!lists.some((l) => l.length) && (input.topicId || input.chapterId)) lists.push(await rows(sql`${scope} and (${here} or c.chapter_id = ${input.chapterId}::uuid)`, sql`coalesce(${here}, false) desc, c.chunk_index`, 2));

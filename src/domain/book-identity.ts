@@ -69,3 +69,6 @@ export function editionIn(text: string): string | null {
   const v = m?.[1].replace(/\s+/g, " ").trim().replace(/^چاپ\s+/, "");
   return v && /\d{4}|[آ-ی]+م(?:\s|$)/.test(v) ? v : null;
 }
+
+/** The printing named on the imprint page: «سال انتشار و نوبت چاپ: چاپ چهاردهم ۱۴۰۵». Other lines may only mention printed copies. */
+export const printingOf = (text: string) => editionIn(text.split("\n").filter((l) => /نوبت چاپ|سال انتشار|^چاپ\s/.test(l)).join("\n"));
