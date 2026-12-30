@@ -1,0 +1,70 @@
+name: hoshyar-school
+
+x-app: &app
+  build: .
+  image: hoshyar-school:1.0.0
+  env_file: .env
+  environment: &env
+    DATABASE_URL: postgres://hoshyar:${POSTGRES_PASSWORD:?Run setup.ps1 first, or fill in .env}@db:5432/hoshyar
+    MIGRATE_DATABASE_URL: ""
+    STORAGE_DIR: /app/storage
+  volumes:
+    - storage:/app/storage
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hoshyar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run setup.ps1 first, or fill in .env}
+      POSTGRES_DB: hoshyar
+    ports:
+      - "127.0.0.1:${DB_PORT:-5460}:5432"
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hoshyar -d hoshyar"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  # Runs once at every start: creates or updates the tables and the base data, then ends.
+  setup:
+    <<: *app
+    command: sh -c "npm run -s db:migrate && npm run -s db:seed"
+    depends_on:
+      db: { condition: service_healthy }
+
+  app:
+    <<: *app
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
+  # Every night: deletes what is older than the retention period in the settings.
+  nightly:
+    <<: *app
+    restart: unless-stopped
+    command: sh -c "while true; do sleep 86400; npm run -s retention; done"
+    healthcheck: { disable: true }
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
+  # Not started with the others. Checks the real connection to Cloudflare:  docker compose run --rm ai-check
+  ai-check:
+    <<: *app
+    profiles: [tools]
+    user: root
+    command: npm run -s ai:check
+    healthcheck: { disable: true }
+    volumes:
+      - ./results:/app/results
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
+volumes:
+  db:
+  storage:
