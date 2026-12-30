@@ -27,14 +27,14 @@ SCHOOL_NAME=<نام مدرسه>
 در نشانی‌ها `sslmode` ننویسید؛ گواهی کار آن را می‌کند. یک کلید تازه این‌طور ساخته می‌شود:
 
 ```powershell
-docker run --rm hoshyar-school:1.0.0 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+docker run --rm hoshyar-school:1.1.0 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
 بعد (ایمیج را `docker compose build` می‌سازد):
 
 ```powershell
-docker run --rm --env-file .env.cloud hoshyar-school:1.0.0 sh -c "npm run -s db:migrate && npm run -s db:seed"
-docker run --rm --env-file .env.cloud hoshyar-school:1.0.0 npm run -s admin:create -- --username modir --name "نام شما"
+docker run --rm --env-file .env.cloud hoshyar-school:1.1.0 sh -c "npm run -s db:migrate && npm run -s db:seed"
+docker run --rm --env-file .env.cloud hoshyar-school:1.1.0 npm run -s admin:create -- --username modir --name "نام شما"
 ```
 
 برای هر نسخه تازه، اول پشتیبان بگیرید، بعد خط اول را دوباره بزنید و بعد برنامه را منتشر کنید.
@@ -57,7 +57,7 @@ docker run --rm --env-file .env.cloud hoshyar-school:1.0.0 npm run -s admin:crea
 | `S3_REGION`، `S3_BUCKET`، `S3_ACCESS_KEY_ID`، `S3_SECRET_ACCESS_KEY` | از Supabase |
 | `CLOUDFLARE_ACCOUNT_ID`، `CLOUDFLARE_API_TOKEN` | از Cloudflare، نوع Sensitive |
 
-`vercel.json` پاک‌سازی شبانه را ساعت ۲۲:۳۰ UTC تنظیم می‌کند.
+`vercel.json` پاک‌سازی شبانه را ساعت ۲۲:۳۰ UTC تنظیم می‌کند. همان اجرا کارهای کتاب‌ها و بررسی ماهانه فهرست رسمی را هم جلو می‌برد.
 
 ### ۴. پس از انتشار
 
@@ -89,6 +89,23 @@ school.example.com {
 ```
 
 OCR فارسی و عربی در این راه هست.
+
+## کتاب‌های رسمی
+
+- **Docker:** سرویس `books` با بقیه بالا می‌آید و کارها را اجرا می‌کند.
+- **Vercel:** کارها هنگام باز بودن صفحه همگام‌سازی و در کار شبانه پیش می‌روند. برای سرعت بیشتر، یک زمان‌بند می‌تواند هر چند دقیقه `/api/cron/books` را با سربرگ `Authorization: Bearer <CRON_SECRET>` صدا بزند.
+- **OCR:** Tesseract فقط در ایمیج Docker هست. روی Vercel صفحه‌های اسکن‌شده با مدل Cloudflare و در حد سهمیه خوانده می‌شوند ([quota.md](quota.md)).
+- **سایت رسمی:** در ۳۰ دسامبر ۲۰۲۶ گواهی `chap.sch.ir` منقضی بود و برای دامنه دیگری (`roshd.ir`) صادر شده بود. برنامه در این حالت چیزی دریافت نمی‌کند و دلیل را می‌نویسد. راه جایگزین، بارگذاری فایل در همان صفحه است. اگر سایت گواهی‌اش را درست کند، نیازی به تغییر برنامه نیست.
+
+پیش از بارگذاری می‌شود دید برنامه از یک PDF چه می‌خواند. این فرمان چیزی ذخیره نمی‌کند:
+
+```powershell
+npm run books:check -- "D:\path\book.pdf" math
+```
+
+### ارتقا از 1.0.0
+
+اول پشتیبان بگیرید. بعد `docker compose up -d --build` (یا در Supabase همان فرمان `db:migrate` و `db:seed`). پرامپت تازه سه معلم فقط وقتی خودکار منتشر می‌شود که نسخه اول را عوض نکرده باشید؛ وگرنه پیش‌نویس می‌ماند تا خودتان منتشرش کنید.
 
 ## به‌روزرسانی
 

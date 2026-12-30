@@ -123,11 +123,31 @@
 | `PATCH DELETE` | `/api/admin/topics/:id` | ویرایش و حذف مبحث | `curriculum.manage` | — |
 | `POST` | `/api/admin/topics` | مبحث تازه | `curriculum.manage` | `chapterId`، `title`، `description`، `learningObjectives` |
 
+## کتاب‌های رسمی
+
+| روش | مسیر | کار | دسترسی | ورودی |
+|---|---|---|---|---|
+| `GET` | `/api/admin/curriculum/sync` | وضعیت سه کتاب، فهرست رسمی، دامنه‌ها و سابقه | `curriculum.manage` | اختیاری: `year`، `gradeId` |
+| `POST` | `/api/admin/curriculum/sync` | شروع یافتن و دریافت | `curriculum.manage` | `academicYear`، `gradeId`، `subjectIds` |
+| `POST` | `/api/admin/curriculum/sync/download` | دریافت از نشانی رسمی که مدیر وارد کرده یا از فهرست برداشته | `curriculum.manage` | `academicYear`، `gradeId`، `subjectId`، `url` |
+| `POST` | `/api/admin/curriculum/sync/run` | اجرای کارهای سررسیدشده | `curriculum.manage` | — |
+| `POST` | `/api/admin/curriculum/sync/jobs/:id/retry` | تلاش دوباره | `curriculum.manage` | — |
+| `POST` | `/api/admin/curriculum/sync/hosts` | پذیرش یا رد دامنه دانلودی که خود فهرست رسمی به آن پیوند داده | `settings.manage` | `host`، `approve` |
+| `GET PATCH` | `/api/admin/curriculum/books/:id` | مشخصات، ساختار، ایرادها و نسخه‌های دیگر | `curriculum.manage` | فیلدهای شناسنامه |
+| `PUT` | `/api/admin/curriculum/books/:id/outline` | اصلاح فصل‌ها، بخش‌ها و پیوند با مبحث‌های قبلی | `curriculum.manage` | `chapters` |
+| `POST` | `/api/admin/curriculum/books/:id/pages` | ثبت بازبینی صفحه‌ها | `curriculum.manage` | `pages`، `result` |
+| `POST` | `/api/admin/curriculum/books/:id/approve` | تأیید با هر ۱۰ مورد | `curriculum.manage` | `checklist` |
+| `POST` | `/api/admin/curriculum/books/:id/activate` | فعال کردن نسخه | `curriculum.manage` | — |
+| `POST` | `/api/admin/curriculum/books/:id/withdraw` | خروج از تأیید یا رد | `curriculum.manage` | `decision` |
+| | `/api/admin/curriculum/books/:id/compare` | مقایسه دو نسخه | `curriculum.manage` | نسخه دیگر |
+| | `/api/admin/curriculum/books/:id/questions` و زیرمسیرهای `:questionId`، `run`، `verdict` | آزمون تدریس از روی کتاب | `curriculum.manage` | `page`، `question`، `answer` |
+
 ## سیستم
 
 | روش | مسیر | کار | دسترسی | ورودی |
 |---|---|---|---|---|
-| `GET` | `/api/cron/maintenance` | کارهای شبانه | کلید CRON | — |
+| `GET` | `/api/cron/maintenance` | کارهای شبانه، و کارهای سررسیدشده کتاب‌ها | کلید CRON | — |
+| `GET` | `/api/cron/books` | فقط کارهای کتاب‌ها؛ هر چند دقیقه می‌شود صدایش زد | کلید CRON | — |
 | `GET` | `/api/files/:id` | دریافت فایل، فقط برای صاحب یا کسی که اجازه دارد | هر کاربر | — |
 | `GET` | `/api/health` | سلامت برنامه و دیتابیس | همه | — |
 

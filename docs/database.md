@@ -1,6 +1,6 @@
 # دیتابیس
 
-۴۹ جدول، در یک migration: `drizzle/0000_init.sql`. تعریف نوع‌دار: `src/server/db/schema.ts`.
+۵۷ جدول، در دو migration: `drizzle/0000_init.sql` (۴۹ جدول) و `drizzle/0001_official_textbooks.sql` (۸ جدول تازه و ستون‌های تازه). تعریف نوع‌دار: `src/server/db/schema.ts`.
 
 ## اجرای migration
 
@@ -25,6 +25,21 @@
 | `ai_agents`، `ai_agent_prompt_versions`، `ai_providers`، `ai_agent_configs`، `ai_agent_subjects`، `ai_agent_usage`، `ai_agent_test_runs` | با همین نام‌ها |
 
 جدول‌های تکمیلی: `schools`، `grades`، `sessions`، `password_reset_requests`، `class_supervisors`، `files`، `uploads`، `source_pages`، `source_chunks`، `topic_media`، `questions` (بانک)، `assignments`، `mastery_snapshots`، `student_achievements`، `report_narratives`، `safety_events`، `message_attachments`، `ai_models`، `ai_agent_sources`، `ai_daily_quota`، `ai_queue`، `ai_response_cache`، `rate_limits`، `app_settings`.
+
+## کتاب‌های رسمی (نسخه 1.1)
+
+| جدول | کار |
+|---|---|
+| `curriculum_sources` (ستون‌های تازه) | هر ردیف یک نسخه از یک کتاب است: سال تحصیلی، کد، عنوان، ناشر، چاپ، نشانی رسمی، نشانی واقعی دانلود، زمان دریافت و بررسی، SHA-256، وضعیت همگام‌سازی و آخرین خطا |
+| `curriculum_source_versions` | شماره نسخه و وضعیت: منتظر، تأییدشده، فعال، پیشین، ردشده. برای هر درس، پایه و سال فقط یک نسخه فعال ممکن است و خود دیتابیس این را نگه می‌دارد |
+| `textbook_catalog` | آنچه در فهرست رسمی دیده شده |
+| `curriculum_sync_jobs`، `curriculum_sync_logs` | کارهای پس‌زمینه و سابقه هر مرحله |
+| `official_download_hosts` | دامنه‌هایی که فهرست رسمی به آن‌ها پیوند داده و تصمیم مدیر |
+| `textbook_outlines` | فهرست استخراج‌شده از کتاب، همان‌طور که خوانده شد، و وضعیت بررسی آن |
+| `curriculum_topic_links` | هر بخش کتاب ادامه کدام مبحث قبلی است |
+| `textbook_questions` | سؤال‌های واقعی کتاب برای آزمون تدریس |
+
+ارتقا هیچ مبحث، سؤال، گفت‌وگو یا پیشرفتی را پاک نمی‌کند. این روی دیتابیس نسخه 1.0.0 با داده یک دانش‌آموز آزموده شد: ۷۰ مبحث، ۶۳۲ سؤال و ردیف‌های پیشرفت دست‌نخورده ماند.
 
 ## سیاست حذف
 

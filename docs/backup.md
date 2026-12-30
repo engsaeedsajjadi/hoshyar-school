@@ -22,10 +22,10 @@ Copy-Item .env ./backups/env.txt
 داده‌های فعلی با محتوای پشتیبان **جایگزین می‌شوند**.
 
 ```powershell
-docker compose stop app nightly
+docker compose stop app books nightly
 docker compose cp ./backups/db.dump db:/tmp/restore.dump
 docker compose exec -T db pg_restore -U hoshyar -d hoshyar --clean --if-exists /tmp/restore.dump
-docker compose start app nightly
+docker compose start app books nightly
 docker compose cp ./backups/files.tgz app:/tmp/restore.tgz
 docker compose exec -T app tar xzf /tmp/restore.tgz -C /app
 ```
