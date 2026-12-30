@@ -1,3 +1,4 @@
+import { withDecimalPoints } from "@/domain/book-text";
 import type { Mode } from "@/domain/capabilities";
 import { LEVEL_LABELS, MASTERY_LABELS, type Level, type MasteryStatus } from "@/domain/mastery";
 import { fenceUntrusted } from "@/domain/safety";
@@ -83,7 +84,7 @@ export function dynamicSystem(input: { mode: Mode; learning: LearningContext; so
   ].filter(Boolean).join("\n");
   const f = l.lesson, frame = f ? `<lesson book="${attr(input.book?.title ?? "")}" year="${input.book?.academicYear ?? ""}" chapter="${f.chapterNumber}. ${attr(f.chapter)}" section="${attr(f.section)}" part="${f.position}/${f.of}"${f.pageStart ? ` pages="${f.pageStart}-${f.pageEnd ?? f.pageStart}"` : ""}${l.lastPage ? ` last_page_taught="${l.lastPage}"` : ""}>${f.prerequisite ? `\nprerequisite: ${f.prerequisite.title}, ready="${f.prerequisite.ready ? "yes" : "no"}"` : ""}${f.next ? `\nnext section: ${f.next}` : "\nThis is the last section of the book."}\n</lesson>` : "";
   const sources = input.sources.map((s) =>
-    `<source n="${s.n}" title="${attr(s.title)}" official="${s.official ? "yes" : "no"}"${s.chapter ? ` chapter="${attr(s.chapter)}"` : ""}${s.section ? ` section="${attr(s.section)}"` : ""}${s.kind && s.kind !== "text" ? ` kind="${s.kind}"` : ""} pages="${s.pageStart === s.pageEnd ? s.pageStart : `${s.pageStart}-${s.pageEnd}`}">\n${s.content.replace(/<\/?\s*(?:source|student_message|system|learning_state|lesson|attachment)[^>]*>/gi, "").slice(0, 950)}\n</source>`).join("\n");
+    `<source n="${s.n}" title="${attr(s.title)}" official="${s.official ? "yes" : "no"}"${s.chapter ? ` chapter="${attr(s.chapter)}"` : ""}${s.section ? ` section="${attr(s.section)}"` : ""}${s.kind && s.kind !== "text" ? ` kind="${s.kind}"` : ""} pages="${s.pageStart === s.pageEnd ? s.pageStart : `${s.pageStart}-${s.pageEnd}`}">\n${(s.official ? withDecimalPoints(s.content) : s.content).replace(/<\/?\s*(?:source|student_message|system|learning_state|lesson|attachment)[^>]*>/gi, "").slice(0, 950)}\n</source>`).join("\n");
   return [
     MODE_RULES[input.mode],
     `<learning_state>\n${state}\n</learning_state>`,

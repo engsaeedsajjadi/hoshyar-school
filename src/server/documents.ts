@@ -1,28 +1,30 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { AppError } from "./errors";
+import { pageGlyphs } from "./pdf-glyphs";
 import { cleanBookText, type Line } from "@/domain/book-text";
-import { linesText, pageLines, type Piece } from "@/domain/page-layout";
+import { glyphLines, linesText, mostlyRtl, pageLines, type Piece } from "@/domain/page-layout";
 
 export type PageText = { page: number; text: string; /** lines with the height of their letters, for finding printed headings */ lines?: Line[] };
 const clean = cleanBookText;
 
 /** Text of a PDF page by page, in pure JavaScript, so it also runs on serverless hosts. */
 export async function extractPdfText(body: Buffer, maxPages = 600): Promise<PageText[]> {
-  const { getDocumentProxy } = await import("unpdf");
-  const pdf = await openPdf(getDocumentProxy, body);
+  const { getDocumentProxy, getResolvedPDFJS } = await import("unpdf");
+  const pdf = await openPdf(getDocumentProxy, body), { OPS } = (await getResolvedPDFJS()) as unknown as { OPS: Record<string, number> };
   if (pdf.numPages > 600) throw new AppError(422, "too_many_pages", "این فایل بیش از ۶۰۰ صفحه دارد.");
   const out: PageText[] = [];
   for (let n = 1; n <= Math.min(pdf.numPages, maxPages); n++) {
     const page = await pdf.getPage(n);
-    const items = (await page.getTextContent()).items.filter((i): i is Extract<typeof i, { str: string }> => "str" in i), lines = pageLines(items as Piece[], page.view[3] - page.view[1]);
+    const height = page.view[3] - page.view[1], drawn = await pageGlyphs(page as never, OPS).catch(() => null);
+    const lines = drawn && mostlyRtl(drawn.glyphs) ? glyphLines(drawn.glyphs, drawn.rules, drawn.hooks, height) : pageLines((await page.getTextContent()).items.filter((i): i is Extract<typeof i, { str: string }> => "str" in i) as Piece[], height);
     out.push({ page: n, text: clean(linesText(lines)), lines });
     page.cleanup();
   }
   return out;
 }
 async function openPdf(open: typeof import("unpdf").getDocumentProxy, body: Buffer) {
-  try { return await open(new Uint8Array(body), { isEvalSupported: false } as never); }
+  try { return await open(new Uint8Array(body), { isEvalSupported: false, /* only the text is read here; pictures would cost time and memory */ maxImageSize: 16, verbosity: 0 } as never); }
   catch { throw new AppError(422, "bad_pdf", "این PDF باز نمی‌شود. شاید رمز دارد یا خراب است."); }
 }
 

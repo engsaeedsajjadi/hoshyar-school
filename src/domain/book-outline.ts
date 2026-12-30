@@ -23,18 +23,20 @@ const bare = (s: string) => s.replace(/[\u064B-\u0652\u0670\u0640]/g, "").replac
 /** «فصل ۳: اعداد» → «اعداد». The number itself is kept separately. */
 export function withoutMarker(title: string): string {
   const t = title.replace(/^\s*(?:فصل|بخش|درس|الدرس|(?:ا[\u064B-\u0652]*ل[\u064B-\u0652]*د[\u064B-\u0652]*ر[\u064B-\u0652]*س[\u064B-\u0652]*)|lesson|unit|chapter)\s*[:‌ـ-]?\s*(?:[0-9۰-۹٠-٩]{1,2}|(?:ال|اَل|اَلْ)?[آ-ی\u0600-\u06FF]+)?\s*[:：.\-–—ـ|]*\s*/i, "").trim();
-  return t || title.trim();
+  // «الدرس الحادي عشر (…)»: the second word of the number, and brackets that only set the name apart
+  const rest = t.replace(/^(?:ع[\u064B-\u0652]*ش[\u064B-\u0652]*ر[\u064B-\u0652]*)(?=[\s(])/, "").trim(), name = /^\(([^()]{2,})\)$/.exec(rest)?.[1].trim() ?? rest;
+  return name || title.trim();
 }
 function readEntry(line: string): { title: string; page: number } | null {
   const s = toLatinDigits(line).trim();
   const end = new RegExp(`^(.*?[^\\d\\s.…·•_ـ\\-–—:|])${LEADER}\\s(\\d{1,3})$|^(.*?[^\\d\\s.…·•_ـ\\-–—:|])[.…·•_ـ]{2,}\\s*(\\d{1,3})$`).exec(s);
-  const start = end ? null : new RegExp(`^(\\d{1,3})(?:\\s*[.…·•_ـ]{2,}\\s*|\\s+)(\\D.*)$`).exec(s);
-  const title = (end ? end[1] ?? end[3] : start?.[2])?.trim(), page = Number(end ? end[2] ?? end[4] : start?.[1]);
+  const own = end ? null : /^(.*(?:فصل|درس|بخش|lesson|unit|chapter|review|مرور)\s*\d{1,2})[\s.…·•_ـ]+(\d{1,3})$/i.exec(s), start = end || own ? null : new RegExp(`^(\\d{1,3})(?:\\s*[.…·•_ـ]{2,}\\s*|\\s+)(\\D.*)$`).exec(s);
+  const title = (end ? end[1] ?? end[3] : own?.[1] ?? start?.[2])?.trim(), page = Number(end ? end[2] ?? end[4] : own?.[2] ?? start?.[1]);
   return title && /\p{L}{2}/u.test(title) && title.length <= 120 && page > 0 ? { title, page } : null;
 }
 const joinable = (lines: string[]) => {
   const out: string[] = [];
-  for (const l of lines.map((x) => x.trim()).filter(Boolean)) {
+  for (const l of lines.map((x) => x.replace(/\s*\|\s*/g, " ").trim()).filter(Boolean)) {
     const prev = out[out.length - 1];
     // «Lesson 1» on one line and its name and page on the next, or a page number that slipped to its own line
     if (prev && !readEntry(prev) && (/^[.…·\s]*[0-9۰-۹٠-٩]{1,3}$/.test(l) || (detectChapter(prev) !== null && bare(prev).length < 22))) out[out.length - 1] = `${prev} ${l}`;
@@ -50,7 +52,8 @@ export function readToc(pages: BookPage[], bookPages: number, within = 24): { en
     // The contents of a language book can be a table without page numbers. It is remembered, so that titles can be compared with it.
     const table = (named && /(?:^|\n)map of /i.test(p.text)) || (p.pdfPage - 1 === last && !entries.length && /key language|vocabulary\s*:/i.test(p.text));
     if (table) { pdfPages.push(p.pdfPage); last = p.pdfPage; continue; }
-    if (!named && last !== p.pdfPage - 1) continue;
+    // A book has one contents list, on pages that follow each other.
+    if (entries.length ? last !== p.pdfPage - 1 : !named) continue;
     const found = joinable(p.text.split("\n")).flatMap((raw) => { const e = readEntry(raw); return e && e.page <= bookPages ? [{ raw, title: e.title.replace(/[\s.…·•_ـ]+$/, ""), page: e.page, pdfPage: p.pdfPage, chapter: null as number | null }] : []; });
     // Page numbers of a real contents page rise; body text with stray numbers does not.
     const rising = found.filter((e, i) => i === 0 || e.page >= found[i - 1].page).length;
@@ -58,7 +61,7 @@ export function readToc(pages: BookPage[], bookPages: number, within = 24): { en
     entries.push(...found); pdfPages.push(p.pdfPage); last = p.pdfPage;
   }
   const top = entries.filter((e) => TOP.test(bare(e.title))).length >= 2;
-  for (const e of entries) if ((top ? TOP : LOWER).test(bare(e.title))) e.chapter = detectChapter(e.title);
+  for (const e of entries) if (!/^(?:مرور|دوره|خلاصه|review)/i.test(bare(e.title)) && (top ? TOP : LOWER).test(bare(e.title))) e.chapter = detectChapter(e.title);
   return { entries, pdfPages };
 }
 
@@ -72,18 +75,31 @@ export function titleOnPage(title: string, text: string): boolean {
 }
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : 0; };
 /** Large short lines inside a chapter: printed headings of its sections. Running headers, labels and the chapter's own title are left out. */
-function headings(pages: BookPage[], chapterTitle: string, common: Map<string, number>): { title: string; page: number }[] {
+function headings(pages: BookPage[], chapterTitle: string, common: Map<string, number>, usual: number): { title: string; page: number }[] {
   const lines = pages.flatMap((p) => (p.lines ?? []).filter((l) => !l.side).map((l) => ({ ...l, page: p.page }))).sort((a, b) => a.page - b.page || (a.y ?? 0) - (b.y ?? 0)), body = median(lines.flatMap((l) => (l.text.length > 25 ? [l.size] : [])));
   if (!body) return [];
-  const own = compactAnswer(chapterTitle), out: { title: string; page: number }[] = [];
+  // Arabic lessons set the name of the text, the grammar point and the exercises only a little larger than the text.
+  const arabic = /[\u064B-\u0652]/.test(chapterTitle), big = arabic ? Math.max(body, usual) * 1.05 : body * 1.2;
+  const own = compactAnswer(chapterTitle), opening = Math.min(...pages.map((p) => p.page)), out: { title: string; page: number }[] = [];
   for (const l of lines) {
-    const t = l.text.trim(), c = compactAnswer(t), kind = blockKind(t);
+    const kind = blockKind(l.text), t = (arabic && kind === "exercise" ? l.text.replace(/^\d+\s*/, "") : l.text).trim(), c = compactAnswer(t);
     // «Conversation» or «المعجم» returns in every lesson and is one of its parts; «Practice 1» or «تمرین» is an exercise inside a part.
-    const part = kind === "conversation" || kind === "vocabulary";
-    if (l.size < body * 1.2 || t.length < 4 || t.length > 70 || !/\p{L}{3}/u.test(t) || !/^[\p{Lu}\u0621-\u064A\u0671-\u06D3]/u.test(t) || /[.؟?!:،]$/.test(t) || c === own || own.includes(c) || detectChapter(t) !== null || (!part && (kind || common.get(c)! > 2))) continue;
-    if (!out.some((o) => compactAnswer(o.title) === c)) out.push({ title: t, page: l.page });
+    const drill = arabic && kind === "exercise" && !out.some((o) => blockKind(o.title) === "exercise"), again = arabic && c === own && l.page > opening && out.length > 0, part = kind === "conversation" || kind === "vocabulary" || drill || again;
+    if (l.size < big || t.length < 4 || t.length > 70 || !/\p{L}{3}/u.test(t) || !/^[\p{Lu}\u0621-\u063A\u0641-\u064A\u0671-\u06D3]/u.test(t) || (!drill && /[.؟?!:،]$/.test(t)) || (!again && (c === own || own.includes(c))) || detectChapter(t) !== null || (!part && (kind || common.get(c)! > 2))) continue;
+    if (!out.some((o) => compactAnswer(o.title) === c)) out.push({ title: t.replace(/\s*\|\s*/g, "، ").replace(/\s*:$/, "").replace(/\u0640+/g, ""), page: l.page });
   }
   return out.slice(0, 30);
+}
+/** Some chapters open with a list of their parts, and each name stands again where the part begins. */
+function openingList(pages: BookPage[]): { title: string; page: number }[] {
+  const sorted = [...pages].sort((a, b) => a.page - b.page), out: { title: string; page: number }[] = [];
+  for (const l of sorted[0]?.lines ?? []) {
+    const c = compactAnswer(l.text);
+    if (l.side || c.length < 6 || l.text.length > 60) continue;
+    const at = sorted.slice(1).find((p) => (p.lines ?? []).some((x) => !x.side && compactAnswer(x.text) === c));
+    if (at) out.push({ title: l.text.trim(), page: at.page });
+  }
+  return out.length >= 3 && out.every((x, i) => i === 0 || x.page >= out[i - 1].page) ? out : [];
 }
 /** Names printed at the edge of the pages, on every page of a lesson */
 export type HeaderRun = { number: number | null; title: string; from: number; to: number };
@@ -131,7 +147,7 @@ function fromHeaders(pages: BookPage[]): Start[] {
 export function buildOutline(pages: BookPage[], toc: TocEntry[]): OutlineChapter[] {
   const at = new Map(pages.map((p) => [p.page, p])), lastPage = Math.max(0, ...pages.map((p) => p.page));
   let starts: Start[] = [];
-  for (const e of toc) if (e.chapter !== null && !starts.some((s) => s.number === e.chapter)) starts.push({ number: e.chapter, title: withoutMarker(e.title), page: e.page, origin: "toc" });
+  for (const e of toc) if (e.chapter !== null && !starts.some((s) => s.number === e.chapter)) starts.push({ number: e.chapter, title: withoutMarker(e.title).replace(/\u0640+/g, ""), page: e.page, origin: "toc" });
   if (!starts.length) starts = fromHeaders(pages);
   if (!starts.length) {
     // No usable contents page: chapter openings found in the body, never a list from outside the book.
@@ -146,12 +162,19 @@ export function buildOutline(pages: BookPage[], toc: TocEntry[]): OutlineChapter
   starts = starts.sort((a, b) => a.page - b.page);
   const common = new Map<string, number>();
   for (const p of pages) for (const l of p.lines ?? []) if (!l.side) common.set(compactAnswer(l.text), (common.get(compactAnswer(l.text)) ?? 0) + 1);
+  // The larger of the sizes that running text really uses in this book
+  const sizes = new Map<number, number>();
+  let letters = 0;
+  for (const p of pages) for (const l of p.lines ?? []) if (l.text.length > 25) { sizes.set(l.size, (sizes.get(l.size) ?? 0) + l.text.length); letters += l.text.length; }
+  const usual = Math.max(0, ...[...sizes].filter(([, n]) => n > letters * 0.15).map(([z]) => z));
   return starts.map((s, i) => {
     const pageEnd = Math.max(s.page, Math.min(s.end ?? lastPage, (starts[i + 1]?.page ?? lastPage + 1) - 1)), extra = s.extra ?? [];
     const own = pages.filter((p) => p.page >= s.page && p.page <= pageEnd && !extra.some((r) => p.page >= r.from && p.page <= r.to)), head = at.get(s.page)?.text ?? "";
-    const listed = toc.filter((e) => e.chapter === null && e.page >= s.page && e.page <= pageEnd).map((e) => ({ title: e.title, page: e.page, origin: "toc" as Origin }));
-    const parts = listed.length ? listed : headings(own, s.title, common).map((h) => ({ ...h, origin: "heading" as Origin }));
-    const list = [...(parts.length ? parts : [{ title: s.title, page: s.page, origin: s.origin }]), ...extra.map((r) => ({ title: r.title, page: r.from, origin: "header" as Origin }))];
+    const listed = toc.filter((e) => e.chapter === null && e.page >= s.page && e.page <= pageEnd).map((e) => ({ title: e.title.replace(/\u0640+/g, ""), page: e.page, origin: "toc" as Origin }));
+    const small = listed.length && listed.some((e) => e.page - s.page <= 2) ? [] : openingList(own), printed = (small.length ? small : headings(own, s.title, common, usual)).map((h) => ({ ...h, origin: "heading" as Origin }));
+    // A contents page that names only the review of a chapter leaves its beginning to the headings.
+    const parts = listed.length && listed[0].page - s.page <= 2 ? listed : [...printed.filter((h) => !listed.length || h.page < listed[0].page), ...listed];
+    const list = [...(parts.length && (parts[0].origin !== "toc" || parts[0].page - s.page <= 2) ? parts : [{ title: s.title, page: s.page, origin: s.origin }, ...parts]), ...extra.map((r) => ({ title: r.title, page: r.from, origin: "header" as Origin }))];
     return {
       number: s.number, title: s.title, pageStart: s.page, pageEnd, origin: s.origin, confirmed: titleOnPage(s.title, head) || (at.has(s.page) && detectChapter(head) === s.number),
       sections: list.map((x, j) => ({ title: x.title, pageStart: j === 0 ? s.page : x.page, pageEnd: Math.max(x.page, (list[j + 1]?.page ?? pageEnd + 1) - 1), origin: x.origin, confirmed: titleOnPage(x.title, at.get(x.page)?.text ?? ""), previousTopicIds: [] })),

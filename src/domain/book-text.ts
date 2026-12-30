@@ -23,7 +23,7 @@ export function textQuality(text: string, lang: BookLang): TextQuality {
   if (junk.join("").length > letters.length * 0.1 || wrongScript) return { ok: false, reason: "garbled" };
   const words = normalizeScript(text).toLowerCase().split(/[^\p{L}]+/u).filter(Boolean);
   // Handwriting pages show the alphabet itself.
-  if (words.length < 25 || (lang === "en" && /a (?:a )?b (?:b )?c (?:c )?d (?:d )?e /.test(`${words.join(" ")} `))) return { ok: true, reason: null };
+  if (words.length < 25 || (lang === "ar" && words.length < 60 && (text.match(/ \| /g)?.length ?? 0) >= 6) || (lang === "en" && /a (?:a )?b (?:b )?c (?:c )?d (?:d )?e /.test(`${words.join(" ")} `))) return { ok: true, reason: null };
   const list = COMMON[lang].map((w) => normalizeScript(w)).filter((w) => w.length > 1), back = list.map((w) => [...w].reverse().join("")).filter((w) => !list.includes(w));
   const hits = words.filter((w) => list.includes(w)).length, wrong = words.filter((w) => back.includes(w)).length;
   if (wrong >= 3 && wrong > hits * 2) return { ok: false, reason: "reversed" };
@@ -66,3 +66,5 @@ export function blockKind(line: string): BlockKind | null {
   for (const [kind, re] of KINDS) { const m = re.exec(s); if (m && (s.length <= 40 || /^\s*[\d:.)\-–]/.test(s.slice(m[0].length)))) return kind; }
   return null;
 }
+/** Persian books print the decimal point as a slash («1/5» for one and a half), and real fractions with a bar. The model gets the usual point. Dates keep their slashes. */
+export const withDecimalPoints = (s: string) => (/[\u0600-\u06FF]|\\frac/.test(s) ? s.replace(/(?<![\d/])(\d+)\/(\d+)(?![\d/])/g, "$1.$2") : s);

@@ -2,9 +2,9 @@
 import { describe, expect, it } from "vitest";
 import { bookCodeIn, bookKind, editionIn, gradesIn, imprintOf, plainYears, schoolYears, subjectIn, validYear } from "@/domain/book-identity";
 import { buildOutline, chunkBook, diffOutlines, headerRuns, identityIssues, isPageNumber, outlineIssues, readToc, settleOutline, suggestLinks, titleOnPage, type BookPage, type OutlineChapter } from "@/domain/book-outline";
-import { blockKind, cleanBookText, detectPageOffset, textQuality, type Line } from "@/domain/book-text";
+import { blockKind, cleanBookText, detectPageOffset, textQuality, withDecimalPoints, type Line } from "@/domain/book-text";
 import { cleanPageClaims, PageClaimGuard, pagesNamed, UNVERIFIED_PAGE, wrongEqualities } from "@/domain/grounding";
-import { pageLines, repairLamAlef, type Piece } from "@/domain/page-layout";
+import { glyphLines, pageLines, repairLamAlef, type Glyph, type Piece } from "@/domain/page-layout";
 import { extractPdfText, readTsv } from "@/server/documents";
 import { answerIn, teachingTest } from "@/server/textbooks/evaluate";
 import { FRONT, TEST_CHAPTERS, testBook } from "../support/books";
@@ -14,7 +14,6 @@ const read = async (b: Parameters<typeof testBook>[0]) => {
   const toc = readToc(pages, 400);
   return { raw, o, pages, toc, outline: buildOutline(pages, toc.entries) };
 };
-const squash = (s: string) => s.replace(/\u200c/g, "");
 
 describe("who is this book: year, grade, subject, code", () => {
   it("reads school years in every way they are written, also with swapped halves", () => { expect(schoolYears("سال تحصیلی ۱۴۰۵-۱۴۰۶")).toEqual(["1405-1406"]); expect(schoolYears("1406 – 1405")).toEqual(["1405-1406"]); expect(schoolYears("۱۴۰۵/۰۶")).toEqual(["1405-1406"]); expect(schoolYears("تلفن 1405-1409")).toEqual([]); });
@@ -41,6 +40,33 @@ describe("text of a page", () => {
   it("local OCR gives a confidence weighted by word length", () => { expect(readTsv("h\n5\t1\t1\t1\t1\t1\t0\t0\t0\t0\t90\tسلام\n5\t1\t1\t1\t1\t2\t0\t0\t0\t0\t50\tدنیا\n5\t1\t1\t1\t2\t1\t0\t0\t0\t0\t70\tخط")).toEqual({ text: "سلام دنیا\nخط", confidence: 70 }); });
 });
 
+describe("a page read letter by letter", () => {
+  let run = 0;
+  /** Shapes from left to right: [text, x, width], on one height */
+  const row = (y: number, cells: [string, number, number][], o: Partial<Glyph> = {}): Glyph[] => { run++; return cells.map(([s, x, w]) => ({ s, x, y, w, size: 14, turn: 0, run, font: "f", ...o })); };
+  const texts = (g: Glyph[], rules: Parameters<typeof glyphLines>[1] = [], hooks: Parameters<typeof glyphLines>[2] = []) => glyphLines(g, rules, hooks, 800).map((l) => l.text);
+  it("joined letters keep their order and marks go to the letter they stand on", () => {
+    // «سَلامٌ» with the joined shape «لا» and three marks drawn on their own
+    expect(texts([...row(700, [["م", 100, 8], ["لا", 108, 7], ["س", 115, 9]]), ...row(705, [["ٌ", 102, 0]]), ...row(705, [["َ", 117, 0]])])).toEqual(["سَلامٌ"]);
+    // two vowels in one shape on two joined letters, stored from left to right
+    expect(texts([...row(700, [["بر", 100, 12], ["ص", 112, 9]]), ...row(705, [["ُِ", 104, 0]])])).toEqual(["صبِرُ"]);
+  });
+  it("a blank under a letter is a half-space, a visible one is a space", () => { expect(texts(row(700, [["ا", 80, 3], ["ه", 83, 6], ["ه", 90, 7], [" ", 90, 3], ["ن", 97, 6], ["ا", 103, 3], ["د", 106, 7]]))).toEqual(["دانه‌ها"]); });
+  it("powers, fractions and roots are written out", () => {
+    expect(texts([...row(700, [["7", 50, 6], ["+", 59, 6], ["4", 65, 6], ["=", 74, 6]]), ...row(705, [["3", 56, 3]], { size: 8 })])).toEqual(["7^3+4="]);
+    expect(texts([...row(707, [["2", 50, 6]]), ...row(692, [["9", 50, 6]]), ...row(700, [["ب", 80, 8]])], [{ x: 49, w: 8, y: 704 }]).join(" ")).toContain("\\frac{2}{9}");
+    expect(texts([...row(700, [["8", 50, 6], ["1", 56, 6]]), ...row(700, [["ب", 90, 8]])], [{ x: 49, w: 14, y: 711 }], [{ x: 49, top: 711, bottom: 698 }])[0]).toContain("\\sqrt{81}");
+  });
+  it("coordinates between tall brackets are a column", () => { expect(texts([...row(700, [["ب", 80, 8]]), ...row(700, [["A", 20, 8], ["=", 30, 6]]), ...row(708, [["\uf8ee", 40, 4], ["\uf8f9", 56, 4]], { size: 11 }), ...row(690, [["\uf8f0", 40, 4], ["\uf8fb", 56, 4]], { size: 11 }), ...row(707, [["9", 47, 6]], { size: 11 }), ...row(692, [["8", 47, 6]], { size: 11 })])[0]).toContain("\\begin{bmatrix}9\\\\8\\end{bmatrix}"); });
+  it("a line of a table and the marks of an axis are no fractions", () => {
+    const digits = [...row(710, [["4", 60, 6]]), ...row(692, [["9", 60, 6]]), ...row(760, [["ا", 60, 6], ["ب", 66, 6]])];
+    expect(texts(digits, [{ x: 40, w: 50, y: 705 }]).join()).not.toContain("frac");
+    expect(texts(digits, [{ x: 58, w: 10, y: 705 }]).join()).toContain("\\frac{4}{9}");
+  });
+  it("the label on the edge becomes the heading of what stands beside it", () => { const g = [...row(700, [["ب", 300, 8], ["ا", 308, 4], ["ب", 312, 8]]), ...row(500, [["ا", 300, 4], ["ب", 304, 8]]), ...[..."نیرمت"].map((s, i) => ({ s, x: 560, y: 520 + i * 7, w: 7, size: 14, turn: 90, run: 999, font: "f" }))]; expect(glyphLines(g, [], [], 800).map((l) => [l.text, !!l.side])).toEqual([["باب", false], ["تمرین", false], ["با", false]]); });
+  it("a printed decimal slash becomes a point for the model; a date does not", () => { expect(withDecimalPoints("طول 2/5 متر در 1405/3/2")).toBe("طول 2.5 متر در 1405/3/2"); expect(withDecimalPoints("page 1/5")).toBe("page 1/5"); });
+});
+
 describe("page numbers", () => {
   it("the printed number comes from the pages, not from the position in the file", async () => { const { o } = await read({ subject: "math" }); expect(o).toMatchObject({ offset: -FRONT, confident: true, disagree: [] }); });
   it("a few stray numbers prove nothing", () => { expect(detectPageOffset([{ page: 1, text: "12" }, { page: 2, text: "متن" }, { page: 3, text: "40" }]).confident).toBe(false); });
@@ -52,12 +78,12 @@ describe("contents, chapters and sections", () => {
   for (const subject of ["math", "arabic", "english"] as const) it(`${subject}: chapters, sections and pages are those of the book`, async () => {
     const { outline, pages } = await read({ subject }), want = TEST_CHAPTERS[subject];
     expect(outline.map((c) => c.number)).toEqual([1, 2, 3]);
-    expect(outline.map((c) => c.title)).toEqual(want.map((c) => squash(c.title)));
+    expect(outline.map((c) => c.title)).toEqual(want.map((c) => c.title));
     let page = 1;
     for (const [i, c] of want.entries()) { expect(outline[i].pageStart).toBe(page); page += c.sections.length * 2; expect(outline[i].pageEnd).toBe(page - 1); expect(outline[i]).toMatchObject({ origin: "toc", confirmed: true }); }
     expect(outlineIssues(outline, pages)).toEqual([]);
   });
-  it("the first section and its page are found in the text", async () => { const { outline } = await read({ subject: "math" }); expect(outline[0].sections.map((s) => [s.title, s.pageStart, s.pageEnd, s.confirmed])).toEqual([[squash("دسته‌های ده‌تایی آزمون"), 1, 2, true], [squash("دانه‌های باقی مانده آزمون"), 3, 4, true]]); });
+  it("the first section and its page are found in the text", async () => { const { outline } = await read({ subject: "math" }); expect(outline[0].sections.map((s) => [s.title, s.pageStart, s.pageEnd, s.confirmed])).toEqual([["دسته‌های ده‌تایی آزمون", 1, 2, true], ["دانه‌های باقی مانده آزمون", 3, 4, true]]); });
   it("without contents the chapters come from their openings, and the reviewer is told", async () => { const { pages } = await read({ subject: "math" }), body = pages.filter((p) => p.pdfPage > FRONT), o = buildOutline(body, []); expect(o.map((c) => [c.number, c.pageStart])).toEqual([[1, 1], [2, 5], [3, 9]]); expect(outlineIssues(o, body).map((i) => i.code)).toContain("no_toc"); });
   it("nothing recognisable gives no chapter at all; none is invented", () => { const pages = [{ page: 1, pdfPage: 1, text: "متنی بدون هیچ فصل" }]; expect(buildOutline(pages, [])).toEqual([]); expect(outlineIssues([], pages)[0]).toMatchObject({ level: "block", code: "no_outline" }); });
   const side = (text: string, size: number): Line => ({ text, size, side: true, y: 0 });
@@ -75,6 +101,12 @@ describe("contents, chapters and sections", () => {
   it("gaps, wrong order and pages outside the file block the approval", () => { const pages = Array.from({ length: 20 }, (_, i) => ({ page: i + 1 })), codes = (l: OutlineChapter[]) => outlineIssues(l, pages).filter((i) => i.level === "block").map((i) => i.code); expect(codes([ch(1, "الف", 1, 5), ch(3, "ب", 6, 10)])).toEqual(["chapter_gap"]); expect(codes([ch(1, "الف", 6, 9), ch(2, "ب", 3, 5)])).toContain("page_order"); expect(codes([ch(1, "الف", 1, 5), ch(2, "ب", 90, 95)])).toContain("page_outside"); });
   it("after an edit the title is looked up on its page again", () => { const pages = [{ page: 1, pdfPage: 1, text: "فصل ۱ نردبان آزمایشی" }, { page: 2, pdfPage: 2, text: "متن دیگر" }]; expect(settleOutline([ch(1, "نردبان آزمایشی", 1, 2)], pages)[0].confirmed).toBe(true); expect(settleOutline([ch(1, "عنوان ساختگی من", 2, 2)], pages)[0].confirmed).toBe(false); expect(titleOnPage("نردبان", "")).toBe(false); });
   it("a chapter with the same name and number continues in its first section, even when its parts are named differently", () => { const c = ch(3, "My Test Age", 1, 6); c.sections = [{ ...c.sections[0], title: "Conversation" }, { ...c.sections[0], title: "Sounds" }]; expect(suggestLinks([c], [{ id: "t1", title: "عددها", description: "", chapterNumber: 3, chapterTitle: "Lesson 3: My Test Age" }, { id: "t2", title: "خانه", description: "", chapterNumber: 6, chapterTitle: "Lesson 6: My Test House" }])[0].sections.map((s) => s.previousTopicIds)).toEqual([["t1"], []]); });
+  it("a review named in the contents is a part of its chapter, and lessons above twelve are counted", () => {
+    const toc = readToc([{ page: 1, pdfPage: 1, text: "فهرست\nفصل 1 آزمون الف | 3\nبخش نخست آزمون | 4\nمرور فصل 1 | 9\nفصل 2 آزمون ب | 11\nمرور فصل 2 | 15" }], 40).entries;
+    expect(toc.map((e) => [e.title, e.page, e.chapter])).toEqual([["فصل 1 آزمون الف", 3, 1], ["بخش نخست آزمون", 4, null], ["مرور فصل 1", 9, null], ["فصل 2 آزمون ب", 11, 2], ["مرور فصل 2", 15, null]]);
+    const ar = readToc([{ page: 1, pdfPage: 1, text: "الفهرس\nالدَّرْسُ الثّانـي عَشَرَ (اِختِبارٌ أَوَّلُ) | 80\nالدَّرْسُ الثّالِثَ عَشَرَ (اِختِبارٌ آخَرُ) | 90" }], 120).entries;
+    expect(ar.map((e) => e.chapter)).toEqual([12, 13]); expect(buildOutline([{ page: 80, pdfPage: 80, text: "" }, { page: 95, pdfPage: 95, text: "" }], ar).map((c) => c.title)).toEqual(["اِختِبارٌ أَوَّلُ", "اِختِبارٌ آخَرُ"]);
+  });
   it("two editions are compared chapter by chapter", () => { expect(diffOutlines([ch(1, "الف", 1, 5), ch(2, "ب", 6, 9), ch(3, "ج", 10, 12)], [ch(1, "الف", 1, 6), ch(2, "پ", 7, 9), ch(4, "د", 10, 12)]).map((d) => [d.kind, d.number])).toEqual([["moved", 1], ["renamed", 2], ["removed", 3], ["added", 4]]); });
   it("proposes which earlier topic a section continues, and nothing for an unrelated one", () => { const t = [{ id: "t1", title: "جمع عددهای صحیح", description: "", chapterNumber: 2, chapterTitle: "عددهای صحیح" }, { id: "t2", title: "نمودار میله‌ای", description: "", chapterNumber: 9, chapterTitle: "آمار" }], c = ch(2, "عددهای صحیح", 1, 9); c.sections[0].title = "جمع عددهای صحیح"; expect(suggestLinks([c], t)[0].sections[0].previousTopicIds).toEqual(["t1"]); });
 });

@@ -38,7 +38,6 @@ const approve = (id: string) => admin.post(`/admin/curriculum/books/${id}/approv
 const sent = async () => (await mock.requests()).requests[0]?.system ?? "";
 /** The synthetic books are short, and the reviewer is told so; the tests look at everything else. */
 const issues = (d: { outline: { issues: { code: string; level: string }[] } }) => d.outline.issues.filter((i) => i.code !== "few_pages").map((i) => i.code);
-const plain = (s: string) => s.replace(/\u200c/g, "");
 
 beforeAll(async () => { await mock.set(); boss = await bossClient(); admin = (await newStaff(boss, "admin")).client; reader = (await newStaff(boss, "admin")).client; subjects = (await admin.get("/admin/subjects")).body.subjects; gradeId = (await overview()).gradeId; });
 beforeEach(async () => { await mock.set(); });
@@ -186,12 +185,12 @@ describe("approval, activation and teaching", () => {
   it("the lesson brings the right passage, chapter and printed page, and the reply cites it", async () => {
     await mock.set(); const { client: c } = await newStudent(admin), r = await c.chat("math", "دانه‌های زرافشان را چطور می‌شماریم؟"), s = await sent(), done = event(r.events, "done")!;
     expect(s).toContain("زرافشان"); expect(s).toContain('official="yes"'); expect(s).toMatch(/<lesson book="[^"]+" year="1405-1406" chapter="1\. شمردن/); expect(s).toContain('pages="1-2"');
-    expect(done.metadata).toMatchObject({ grounding: "book", sources: [expect.objectContaining({ official: true, pageStart: 1, academicYear: YEAR, chapter: plain(TEST_CHAPTERS.math[0].title) })] });
+    expect(done.metadata).toMatchObject({ grounding: "book", sources: [expect.objectContaining({ official: true, pageStart: 1, academicYear: YEAR, chapter: TEST_CHAPTERS.math[0].title })] });
     // Another subject's teacher never gets it.
     await mock.set(); await c.chat("arabic", "دانه‌های زرافشان"); expect(await sent()).not.toContain("زرافشان آنها");
   });
   it("a page the student names is brought, and a page that the book does not have is said to be missing", async () => {
-    await mock.set(); const { client: c } = await newStudent(admin); await c.chat("math", "صفحه ۵ را توضیح بده"); expect(await sent()).toContain("فیروزهای");
+    await mock.set(); const { client: c } = await newStudent(admin); await c.chat("math", "صفحه ۵ را توضیح بده"); expect(await sent()).toContain("فیروزه‌ای");
     await mock.set(); await c.chat("math", "تمرین صفحه ۹۰ را حل کن"); expect(await sent()).toContain("named page 90, which this book does not have");
   });
   it("an invented page number is taken out of the reply before the student sees it", async () => {
